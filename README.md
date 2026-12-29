@@ -16,12 +16,13 @@ Historical two-second input at 720 × 1280, 25 fps and 16 denoising steps. The c
 
 | Configuration | Cold load | Mean step |
 |---|---:|---:|
-| Initial mapped loader | 298.52 s | 86.12 s |
-| Buffered streaming and grouped W4A16 | 63.95 s | 36.67 s |
-| O_DIRECT, fused QK and PyTorch grouped GEMM | 22.40 s | 34.12 s |
-| 540p baseline · [Pending Live Run] | — | — |
+| Initial mapped loader (720p, 2 s, 25 fps) | 298.52 s | 86.12 s |
+| Buffered streaming and grouped W4A16 (720p, 2 s, 25 fps) | 63.95 s | 36.67 s |
+| O_DIRECT, fused QK and PyTorch grouped GEMM (720p, 2 s, 25 fps) | 22.40 s | 34.12 s |
+| 540p baseline (512 × 896, 2 s, 25 fps, W4A16) | 22.98 s | 17.04 s |
+| 540p baseline (512 × 896, 5 s, 25 fps, W4A16, shared load) | 0 s (resident) | 53.71 s |
 
-The five-second run took 37 min 05 s across the three stages, excluding handoffs. Peak system use reached 111.96 GiB, above the 110 GiB target. The public example uses a different input. See [measurements and limitations](docs/BENCHMARKS.md) for quality metrics, swap counters, decoder comparisons and the two-step 94k and 178k probes.
+At 540p, a single `O_DIRECT` Stage B load ran 2 s (272.66 s denoise), 5 s (859.50 s denoise, **2.28× faster** than 720p) and a 15 s @ 12.5 fps two-step probe (75.17 s/step, 107.16 GiB peak) back-to-back with **zero new swap-out pages** across all four nodes and **zero allocator growth** across three hot-idle checkpoints (21.30–23.28 GiB available). See [measurements and limitations](docs/BENCHMARKS.md) for full operator breakdowns, quality metrics, decoder comparisons, hot-idle residency numbers and 720p/540p capacity probes.
 
 ## Hardware and execution model
 
