@@ -1,0 +1,12 @@
+{
+  "resolution": "540p",
+  "seconds": 2,
+  "fps": 25,
+  "seed": 121,
+  "aspect_ratio": "9:16",
+  "images": {
+    "9:16": "inputs/waterfall-portrait.png",
+    "16:9": "inputs/waterfall-wide.png"
+  },
+  "prompt": "A fixed camera looks across a mountain pool at dawn. A narrow waterfall sends ripples across the surface. Mist drifts through sunlit pine branches. The sound of falling water blends with distant birds."
+}

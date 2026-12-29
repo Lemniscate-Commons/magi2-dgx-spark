@@ -1,0 +1,15 @@
+MAGI-2 on four GB10 nodes
+Copyright 2026 MAGI-2 GB10 Contributors
+
+Apache License 2.0 applies to this project's original contributions.
+This independent project integrates with SandAI MAGI-2 by importing a
+separate checkout. SandAI does not sponsor or endorse this project.
+
+SandAI MAGI-2 code and weights are subject to the MAGI Model Community
+License Agreement v1.0 and applicable third-party notices. Commercial
+use of MAGI materials requires a separate written license from SandAI.
+The Apache license here grants no rights to those materials.
+
+Acknowledgments include Qwen3.5, Wan2.2 VAE, EAR-VAE, TurboVAED, PyTorch,
+Triton, Comfy Kitchen, FlashInfer, LightX2V and DeepSeek.
+See THIRD_PARTY_LICENSES.md for component sources and scope.

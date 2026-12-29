@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magi2-4xgb10"
+version = "0.1.0"
+description = "Phase-separated MAGI-2 inference and CPU weight packing for four NVIDIA GB10 nodes"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"]
+authors = [{name = "MAGI-2 GB10 Contributors"}]
+
+[project.optional-dependencies]
+quant = ["torch>=2.8", "safetensors>=0.4", "numpy>=1.26"]
+runtime = [
+  "torch==2.13.0", "torchvision==0.28.0", "transformers==5.17.0",
+  "triton==3.7.1", "comfy-kitchen==0.2.31", "safetensors==0.8.0",
+  "numpy>=1.26", "soundfile>=0.12.1", "pillow>=10", "imageio[ffmpeg]==2.37.3",
+  "einops>=0.8", "diffusers==0.38.0", "pydantic==2.12.2", "openai>=2",
+]
+flashinfer = ["flashinfer-python==0.7.8"]
+test = ["av>=16"]
+
+[project.scripts]
+magi2-quant = "magi2_gb10.quant.watcher:main"
+magi2-stage = "magi2_gb10.quant.stage:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"magi2_gb10.quant" = ["manifest.json"]
+
+[tool.ruff]
+line-length = 110

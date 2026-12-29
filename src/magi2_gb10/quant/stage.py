@@ -1,0 +1,295 @@
+"""Build one rank on local storage from a complete, mounted source tree."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import tempfile
+from pathlib import Path
+
+from magi2_gb10.paths import CONFIG, MODEL, SOURCE as ROOT
+from magi2_gb10.quant.manifest import PINS, sha, verify
+
+SPLIT = "split_linear_bf16.safetensors"
+DENSE = "shared_dense_mxfp8.safetensors"
+LAYERS = range(2, 38)
+QSIZE = 13050760408
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(str(why))
+
+
+def shard(i):
+    return f"base/model-{i:05d}-of-00041.safetensors"
+
+
+def layer(l):
+    return f"quant_46/layer_{l:02d}"
+
+
+def expert(r):
+    return f"rank{r}_moe_nvfp4.safetensors"
+
+
+def header(p):
+    with p.open("rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        require(0 < n < 16_000_000, p)
+        h = json.loads(f.read(n))
+        h.pop("__metadata__", None)
+        end = 0
+        for k, t in sorted(h.items(), key=lambda it: it[1]["data_offsets"]):
+            a, b = t["data_offsets"]
+            require(
+                a == end
+                and b - a == math.prod(t["shape"]) * {"BF16": 2, "F32": 4, "U8": 1, "F8_E4M3": 1}[t["dtype"]],
+                k,
+            )
+            end = b
+        require(8 + n + end == os.fstat(f.fileno()).st_size, p)
+        return h, 8 + n
+
+
+def seal(l, deep=False):
+    p = ROOT / layer(l)
+    m = json.loads((p / "manifest.json").read_text())
+    s = shard(l + 2)
+    require(
+        (m["format"], m["world_size"], m["layer"], m["source_shard"], m["source_size"])
+        == ("magi2_sm121_46_nvfp4_mxfp8_v1", 4, l, Path(s).name, PINS[s][0]),
+        p,
+    )
+    require((ROOT / s).stat().st_size == m["source_size"], s)
+    for typ, limit in (("nvfp4", 0.985), ("mxfp8", 0.998)):
+        vals = list(m["audit_" + typ].values())
+        require(
+            len(vals) == 8
+            and all(math.isfinite(v) and limit <= v <= 1.000001 for v in vals)
+            and m["min_" + typ + "_cos"] == min(vals),
+            p,
+        )
+    require(set(m["files"]) == {DENSE, *(expert(r) for r in range(4))}, p)
+    for k, v in m["files"].items():
+        f = p / k
+        require(
+            f.stat().st_size == v["size"] == quant_size(l, k) and re.fullmatch("[0-9a-f]{64}", v["sha256"]), f
+        )
+        if deep:
+            require(sha(f) == v["sha256"], f)
+    return m
+
+
+def quant_size(l, k):
+    return (391107296 + 32 * (l >= 10)) if k == DENSE else (1811948264 + 8 * (l >= 10))
+
+
+def split_header(l):
+    key = f"block.layers.{l}.mlp.split_linear.weight"
+    h = json.dumps(
+        {key: dict(dtype="BF16", shape=[8192, 6144], data_offsets=[0, 100663296])}, separators=(",", ":")
+    ).encode()
+    h += b" " * (-len(h) % 8)
+    return key, struct.pack("<Q", len(h)) + h
+
+
+def extract(l):
+    seal(l)
+    src = ROOT / shard(l + 2)
+    dst = ROOT / layer(l) / SPLIT
+    key, pre = split_header(l)
+    h, off = header(src)
+    info = h[key]
+    require(info["shape"] == [8192, 6144] and info["dtype"] == "BF16", key)
+    with src.open("rb") as f:
+        f.seek(off + info["data_offsets"][0])
+        digest = hashlib.sha256(pre)
+        exists = dst.exists()
+        with (
+            tempfile.NamedTemporaryFile(dir=dst.parent, suffix=".tmp", delete=False)
+            if not exists
+            else open(os.devnull, "wb") as w
+        ):
+            w.write(pre)
+            for _ in range(24):
+                buf = f.read(4194304)
+                require(len(buf) == 4194304, "short split read")
+                digest.update(buf)
+                if not exists:
+                    w.write(buf)
+            if not exists:
+                w.flush()
+                os.fsync(w.fileno())
+        test = dst if exists else Path(w.name)
+        require(sha(test) == digest.hexdigest() and list(header(test)[0]) == [key], test)
+        if not exists:
+            os.replace(test, dst)
+    return dict(layer=l, bytes=dst.stat().st_size, sha256=digest.hexdigest(), reused=exists)
+
+
+def schema(r):
+    def fields(rel):
+        return {k: [t["dtype"], t["shape"]] for k, t in header(ROOT / rel)[0].items()}
+
+    raw = {}
+    packed = {}
+    for i in range(1, 42):
+        if (i - 1) % 4 != r:
+            continue
+        h = fields(shard(i))
+        raw.update(h)
+        if i not in range(4, 40):
+            packed.update(h)
+            continue
+        p = Path(layer(i - 2))
+        seal(i - 2)
+        packed.update(fields(p / DENSE))
+        local = fields(p / expert(0))
+        for j in range(1, 4):
+            require(fields(p / expert(j)) == local, p)
+        packed.update(local)
+    return raw, packed
+
+
+def audit(deep=True):
+    index = json.loads((ROOT / "base/model.safetensors.index.json").read_text())["weight_map"]
+    names = {Path(shard(i)).name for i in range(1, 42)}
+    require(len(index) == 856 and set(index.values()) == names, "incomplete DiT index")
+    for i in range(1, 42):
+        path = ROOT / shard(i)
+        keys, _ = header(path)
+        require(set(keys) == {k for k, v in index.items() if v == path.name}, path)
+        if deep and shard(i) in PINS:
+            verify(path, shard(i))
+    if deep:
+        verify(ROOT / "base/audio_latent_stats.safetensors", "base/audio_latent_stats.safetensors")
+    for layer_id in LAYERS:
+        seal(layer_id, deep)
+    print("41 DiT headers, 36 packed layers. No published digest in this subset for shard 41.")
+
+
+def copy(src, dst, digest=None):
+    """Resume a verified prefix. Never replace a conflicting completed file."""
+    if src.resolve() == dst.resolve():
+        require(src.is_file() and (not digest or sha(src) == digest), src)
+        return
+    expected = digest or sha(src)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        require(sha(dst) == expected, f"conflicting destination {dst}")
+        return
+    tmp = dst.with_name(dst.name + ".part")
+    require(not tmp.is_symlink(), tmp)
+    with src.open("rb") as reader:
+        offset = tmp.stat().st_size if tmp.exists() else 0
+        if offset:
+            remaining = offset
+            prefix = hashlib.sha256()
+            while remaining:
+                buf = reader.read(min(remaining, 4 << 20))
+                if not buf:
+                    break
+                prefix.update(buf)
+                remaining -= len(buf)
+            if remaining or prefix.hexdigest() != sha(tmp):
+                reader.seek(0)
+                offset = 0
+        with tmp.open("ab" if offset else "wb") as out:
+            shutil.copyfileobj(reader, out, length=4 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+    require(sha(tmp) == expected, tmp)
+    tmp.rename(dst)
+
+
+def plan(rank):
+    """Yield (source, relative destination, optional pinned digest)."""
+    require(rank in range(4), rank)
+    for i in LAYERS:
+        manifest = seal(i)
+        for name in (expert(rank), DENSE, SPLIT, "manifest.json"):
+            rel = Path(layer(i)) / name
+            yield ROOT / rel, rel, manifest["files"].get(name, {}).get("sha256")
+    for name in [shard(i) for i in (1, 2, 3, 40, 41)] + ["base/model.safetensors.index.json"]:
+        yield ROOT / name, Path(name), PINS.get(name, (None, None))[1]
+    yield CONFIG, Path("base/config.json"), None
+
+
+def media():
+    for name in (
+        "base/audio_latent_stats.safetensors",
+        "vae/Wan2.2_VAE.pth",
+        "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+        "turbo_vae/config.json",
+        "turbo_vae/model.safetensors",
+    ):
+        if name.startswith("turbo_vae/") and not (ROOT / "turbo_vae").is_dir():
+            continue
+        yield ROOT / name, MODEL / name, PINS.get(name, (None, None))[1]
+
+
+def stage(rank, dry_run):
+    dest = MODEL / f"ep4_ready/rank{rank}"
+    encoder = ROOT / "text_encoder"
+    tp = dest / "text_encoder_tp4"
+    jobs = [(src, dest / rel, digest) for src, rel, digest in plan(rank)]
+    if rank == 0:
+        jobs.extend(media())
+    for src in sorted(encoder.iterdir()):
+        if (
+            src.is_file()
+            and src.suffix in {".txt", ".json", ".model", ".jinja"}
+            and not src.name.endswith(".index.json")
+        ):
+            jobs.append((src, tp / src.name, None))
+    require((encoder / "config.json").is_file(), encoder)
+    require((encoder / "model.safetensors.index.json").is_file(), encoder)
+    needed = QSIZE + sum(src.stat().st_size for src, dst, _ in jobs if not dst.exists())
+    print(json.dumps(dict(rank=rank, files=len(jobs) + 1, space_budget_bytes=needed)))
+    if dry_run:
+        return
+    MODEL.mkdir(parents=True, exist_ok=True)
+    require(shutil.disk_usage(MODEL).free > needed + 2**32, "insufficient staging space")
+    for src, dst, digest in jobs:
+        copy(src, dst, digest)
+    from magi2_gb10.runtime.qwen_pack import pack
+
+    with tempfile.TemporaryDirectory(dir=tp) as scratch:
+        packed = Path(scratch) / "model.safetensors"
+        pack(encoder, packed.parent, rank)
+        require(packed.stat().st_size == QSIZE, packed)
+        final = tp / packed.name
+        if final.exists():
+            require(sha(final) == sha(packed), final)
+        else:
+            packed.rename(final)
+    print("ready", dest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["audit", "extract-bf16-split", "stage"])
+    parser.add_argument("--rank", type=int, choices=range(4))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--headers-only", action="store_true")
+    args = parser.parse_args()
+    if args.dry_run and args.action != "stage":
+        parser.error("--dry-run applies only to stage")
+    if args.action == "audit":
+        audit(not args.headers_only)
+    elif args.action == "extract-bf16-split":
+        for i in LAYERS:
+            print(json.dumps(extract(i)), flush=True)
+    elif args.rank is None:
+        parser.error("stage requires --rank")
+    else:
+        stage(args.rank, args.dry_run)
+
+
+if __name__ == "__main__":
+    main()

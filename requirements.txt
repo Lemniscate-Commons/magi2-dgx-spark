@@ -1,0 +1,3 @@
+# Install from the repository root. Use a compatible GB10 wheel source.
+# Install the optional FlashInfer backend separately after checking CUDA compatibility.
+-e .[runtime,test]
