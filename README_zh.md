@@ -1,20 +1,20 @@
-# 在四台 NVIDIA GB10 上运行 MAGI-2（`magi2-4xgb10` v1.1.0）
+# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.1.0）
 
 [English](README.md) · 简体中文
 
-[![CI](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
+[![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
 在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻、四机 0 新增换出页、0 字节显存泄漏**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p（`720 × 1280`）与 540p（`512 × 896`）15 秒多镜头长片**稳定生成。
 
 > **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 
-## v1.1.0 候选版
+## v1.1.0 正式版
 
 四台 GB10 的五造型 720p 基准从 34 分 15 秒缩短到 **30 分 46 秒**（1,845.60 秒），用时减少 **10.2%**。单机系统内存峰值 99.24 GiB。四机均无新增换出，去噪和解码后两次热空闲采样的 CUDA 已分配内存相差 0 字节。长片数据来自实测集成版本，提交树另做短片烟测。插帧和响度处理另计。
 
 默认将前两张参考图视为身份肖像。请把身份图放在前面，若参考图用途不同，可用 `--no-protect-id-refs` 关闭。第 0、1、15 步全层使用稠密 BF16，第 2、3 步的中间 36 层调用 SageAttention 2.2.0。其余实算步使用保留 30% 块的稀疏注意力，QK 用 INT8，PV 用 BF16。只允许第 6、8、10 步复用缓存。
 
-**待全速人工审片。** 银色镜面一段可能遮住眼睛，洋红转身时头发可能扫过脸。详见[逐镜对照](docs/BENCHMARKS.md)和[质量限制](docs/ERROR_BUDGET.md)。加 `--profile v1.0` 可恢复旧版 BF16 注意力、原有路由配置和四个缓存位置，无需 SageAttention。
+**人工审片结论**：已完成全速匿名 A/B 盲测（`v1.0` 在远景小脸维持上略优一点，全速观感差异已很小）。已知逐镜说明：银色镜面一段可能遮住眼睛，洋红转身时头发可能扫过脸；详见[逐镜对照](docs/BENCHMARKS.md)和[质量限制](docs/ERROR_BUDGET.md)。加 `--profile v1.0` 可逐字节恢复旧版 BF16 注意力、原有路由配置和四个缓存位置，无需 SageAttention。
 
 ## v1.0 核心实测成绩（4× GB10 · 15 秒 @ 12.5 fps · 16 步）
 
@@ -79,8 +79,8 @@ flowchart TB
 ### 1. 克隆仓库、配置各节点并另行取得外部权重与上游源码
 
 ```bash
-git clone https://github.com/Lemniscate-Commons/jubilant-train.git
-cd jubilant-train
+git clone https://github.com/Lemniscate-Commons/magi2-dgx-spark.git
+cd magi2-dgx-spark
 cp configs/cluster.example.env configs/cluster.env
 # 按物理 CX7 环路顺序（rank 0..3）在每台主机编辑 configs/cluster.env
 source scripts/env.sh

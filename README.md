@@ -1,20 +1,20 @@
-# MAGI-2 on 4× NVIDIA GB10 (`magi2-4xgb10` v1.1.0)
+# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.1.0)
 
 English · [简体中文](README_zh.md)
 
-[![CI](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
+[![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
 Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load, zero new swap-out pages, and zero memory leak**.
 
 > **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
-## v1.1.0 candidate
+## v1.1.0 Release
 
 On four GB10 nodes the five-look 720p benchmark took **30m 46s** (1,845.60 s), down **10.2%** from 34m 15s. The busiest node reached 99.24 GiB of system memory. All four reported zero new swap-out pages and zero bytes of growth in live CUDA allocations between the idle samples after denoising and decoding. These figures come from the measured integration run. Release-tree smoke tests use shorter inputs. Interpolation and loudness processing are separate.
 
 The default profile protects the first two image references as identity portraits. Put those images first in the request. If the references have a different role, choose `--no-protect-id-refs`. Steps 0, 1 and 15 stay dense BF16. At steps 2 and 3, SageAttention 2.2.0 runs the middle 36 layers. Other active steps use 30% protected sparse attention with INT8 QK and BF16 PV. Only steps 6, 8 and 10 may reuse the cache.
 
-**Review status** — Full-speed review is pending. The Chrome mirror can cover the eyes and the Magenta turn can sweep hair across the face. See the [paired measurements](docs/BENCHMARKS.md) and [quality limits](docs/ERROR_BUDGET.md). Use `--profile v1.0` for the original BF16 attention, router schedule and four cache positions without SageAttention.
+**Review status** — Full-speed blind A/B review completed (minor small-face consistency edge remains on `v1.0`, overall perceptual difference is small). Known look-level notes: the Chrome mirror can cover the eyes and the Magenta turn can sweep hair across the face. See the [paired measurements](docs/BENCHMARKS.md) and [quality limits](docs/ERROR_BUDGET.md). Use `--profile v1.0` for the original BF16 attention, router schedule and four cache positions without SageAttention.
 
 ## v1.0 Headline Measurements (4× GB10 · 15 s @ 12.5 fps · 16 Steps)
 
@@ -81,8 +81,8 @@ Requires four Linux `aarch64` GB10 nodes with CUDA 13.0, PyTorch 2.13.0, Triton 
 ### 1. Clone, configure hosts & obtain external assets separately
 
 ```bash
-git clone https://github.com/Lemniscate-Commons/jubilant-train.git
-cd jubilant-train
+git clone https://github.com/Lemniscate-Commons/magi2-dgx-spark.git
+cd magi2-dgx-spark
 cp configs/cluster.example.env configs/cluster.env
 # Edit configs/cluster.env on each host in physical CX7 ring order (ranks 0..3).
 source scripts/env.sh

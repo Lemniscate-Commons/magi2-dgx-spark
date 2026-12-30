@@ -1,8 +1,10 @@
 # Changelog
 
-## v1.1.0 candidate · pending full-speed review
+## v1.1.0 — 2026-12-30
 
-- The new default ran the 15-second native 720p integration benchmark in 1,845.60 s (30m 46s), a 10.2% wall-time reduction. Chrome and Magenta retain known visibility and identity regressions.
+- Completed full-speed blind human A/B review (`v1.0` holds a slight edge on distant small-face consistency; full-speed perceptual difference is small) and promoted `v1.1.0` as the public release.
+- Renamed GitHub repository to `Lemniscate-Commons/magi2-dgx-spark` (node-count agnostic to accommodate future 2-node and 4-node DGX Spark / GB10 configurations).
+- The new default ran the 15-second native 720p integration benchmark in 1,845.60 s (30m 46s), a 10.2% wall-time reduction. Chrome and Magenta retain known visibility and identity notes.
 - Bound routing to 200,000 rows with the k32wide schedule. Reuse one activation quantization for both shared and modality projections and preserve the ATen reduction order for RMS normalization.
 - Add dense SageAttention interiors, exact BF16 audio/text query rows, protected C1 sparse INT8 QK, two identity reference spans and three isolated cache positions. The original BF16 profile remains available through `--profile v1.0`.
 - Add real-prefix probe windows, per-component latent digests, per-layer dispatch counts and reference audits. Fix the Stage C first-frame geometry lookup and notify peers of a rank-zero postprocessing failure before the next barrier.

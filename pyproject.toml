@@ -13,9 +13,9 @@ license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"]
 authors = [{name = "MAGI-2 GB10 Contributors"}]
 
 [project.urls]
-Homepage = "https://github.com/Lemniscate-Commons/jubilant-train"
-Repository = "https://github.com/Lemniscate-Commons/jubilant-train"
-Issues = "https://github.com/Lemniscate-Commons/jubilant-train/issues"
+Homepage = "https://github.com/Lemniscate-Commons/magi2-dgx-spark"
+Repository = "https://github.com/Lemniscate-Commons/magi2-dgx-spark"
+Issues = "https://github.com/Lemniscate-Commons/magi2-dgx-spark/issues"
 
 [project.optional-dependencies]
 quant = ["torch>=2.8", "safetensors>=0.4", "numpy>=1.26"]
