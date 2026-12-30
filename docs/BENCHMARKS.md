@@ -60,14 +60,14 @@ Sampled at `50 ms` intervals across all 4 nodes (`MemTotal - MemAvailable`). All
 | Shared tensors verified byte-for-byte against source | `964` tensors (`26,099,877,376 B` = `24.307 GiB`) + `72` router tensors (`75,644,928 B`) |
 | Bytewise & 2-step forward parity (1 dense + 1 sparse) | **`max_abs = 0.0`**, `byte_identical = true`, identical latent SHA-256 |
 | Per-rank owned weights + scratch buffer | `66.898 GiB + 2.338 GiB = 69.236 GiB` (**`-16.104 GiB/rank`** vs `85.339 GiB`) |
-| Warm standalone gather median (42 full / 4 skip groups) | `992.35 ms` / `178.91 ms` (`19.57 GB/rank` transferred @ `23.39 GB/s` CX7 ring) |
+| Warm standalone gather median (42 full / 4 skip groups) | `992.35 ms` / `178.91 ms` (`19,574,908,032 B` / rank = **`19.73 GB/s`**, `78.9%` of nominal 200 Gb/s) |
 | Live weight gather share of full step (540p / 720p) | `956.73 ms` (`1.45%`) / `998.35 ms` (**`0.63%`**) |
 
 ### 3.2 Fused Triton W4A16 MoE (`p0_route_fused.py`, Layer 02 Real Weights)
 
-Median of 4 runs per rank averaged across all 4 nodes (`k32wide` schedule: `BLOCK_K = 32`, `num_stages = 3`):
+Median of 4 runs per rank averaged across all 4 nodes (`k32` schedule: `BLOCK_K = 32`, `num_stages = 3`, `indirect = True` in production):
 
-| Padded Tokens | Unfused W4A16 (ms) | Fused Initial (ms) | **Fused `k32wide` (ms)** | **Speedup** | Min Output Cosine | Top-8 / Prob Exact |
+| Padded Tokens | Unfused W4A16 (ms) | Fused Initial (ms) | **Fused `k32` (ms)** | **Speedup** | Min Output Cosine | Top-8 / Prob Exact |
 |---:|---:|---:|---:|---:|---:|---|
 | `112,728` (1 block) | 865.370 | 476.998 | **433.329** | **`1.997×`** | **`0.999999998`** | `True / True` |
 | `199,512` (2 blocks) | 1,585.033 | 856.014 | **783.323** | **`2.023×`** | **`0.999999998`** | `True / True` |

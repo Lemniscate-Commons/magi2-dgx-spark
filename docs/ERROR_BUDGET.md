@@ -21,8 +21,8 @@ Quantization noise, block sparsity, and step caching compound nonlinearly when s
 2. **Dense Early & Final Anchors**: Steps `[0, 1, 2, 3, 15]` run full dense attention. Cutting dense anchors to `[0, 15]` destabilizes cross-shot color and composition.
 3. **100% Dense Audio & Text Queries**: In `sparse_attn_sm121.py`, every audio and text query row runs exact full-sequence BF16 FlashAttention so speech rhythm, stereo correlation, and prompt adherence never degrade from spatial block pruning.
 4. **Native Attention Sink Preservation**: Every attention kernel **must** return exact `LSE` for MAGI-2's `out * sigmoid(lse - sinks[h])`. Kernels lacking `LSE` (e.g. `comfy_kitchen.sol_attn`) are strictly banned.
-5. **Isolated Cache Skips Only (`max_consec = 1`)**: Early steps `[0..3]` and late steps `[14..15]` cannot be skipped; two consecutive steps cannot both be skipped; all 4 ranks synchronize `max(rel, video_err, audio_err)` via `all_reduce(MAX)` so ranks never diverge on skip decisions.
-6. **Zero-Swap & Pointer-Stability Gate**: Any run with `delta pswpout > 0` or altered resident DiT tensor pointers is rejected rather than promoted.
+5. **Isolated Cache Skips Only (`max_consec = 1`)**: Early steps `[0..3]` and late steps `[14..15]` cannot be skipped; two consecutive steps cannot both be skipped; all 4 ranks sum per-modality squared norms globally (`dist.all_reduce(stats)`) and confirm unanimous skip decisions via `dist.all_reduce(flag)`.
+6. **Zero-Swap & Pointer-Stability Gate**: `unified_resident.py` enforces `delta pswpout == 0` after every stage (unless explicitly bypassed with `--allow-swap`) and fails fast if resident DiT tensor pointers change.
 
 ---
 
@@ -59,8 +59,8 @@ When testing any new kernel or schedule change, test **same-trajectory levers be
 - **Fix**: Always call `.contiguous()` on Q/K/V before invoking custom Triton or SageAttention CUDA kernels, and verify rank-0..3 latent hashes match on a 2-step smoke check.
 
 ### Audio Clipping (`> 0 dBTP`) or Tail Frame Duplication
-- **Cause**: Raw EAR-VAE output can exceed `0 dBTP` (e.g. `+1.87 dBTP` measured on native 720p); upstream 25 fps export duplicates the tail frame by default.
-- **Fix**: Pass `--loudnorm` to `unified_resident.py` (calibrates from raw float PCM to `-14.0 LUFS` / `<= -1.5 dBTP` without re-encoding video), and pass `--trim-tail-dup` when using the legacy 3-process `stage_c_decode.py` on clips whose native frame count already matches target duration.
+- **Cause**: Raw EAR-VAE output can exceed `0 dBTP` (e.g. `+1.87 dBTP` measured on native 720p); 25 fps short clips whose native frame count is 1 short of `round(seconds * fps)` (e.g. 49 vs 50 frames at 2 s) duplicate the tail frame by default.
+- **Fix**: Pass `--loudnorm` to `unified_resident.py` or `stage_c_decode.py` (two-pass FFmpeg linear `loudnorm=I=-14:TP=-1:LRA=11` from raw float PCM; verify the encoded AAC true peak afterwards), and pass `--trim-tail-dup` when you want exact native frame counts without tail duplication.
 
 ### Audio / End-of-Clip Prompt Drift
 - **Observation**: At 15 s 720p, MAGI-2's joint audio head can occasionally synthesize rhythmic vocal-like phrasing even when instrumental audio or late-clip silence is requested, and final frames can fade near black.

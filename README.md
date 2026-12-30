@@ -2,15 +2,15 @@
 
 English · [简体中文](README_zh.md)
 
-[![CI](https://img.shields.io/badge/CI-portable%20checks-235789)](.github/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Original code](https://img.shields.io/badge/Original%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
+[![CI](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
-Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load, zero swap-out pages, and zero memory leak**.
+Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load, zero new swap-out pages, and zero memory leak**.
 
-> **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original clean-room code in this repository. Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No upstream code, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+> **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## v1.0 Headline Measurements (4× GB10 · 15 s @ 12.5 fps · 16 Steps)
 
-All 15-second runs below execute **Stage A + Stage B + Stage C inside one persistent four-rank process** (same 5-shot multimodal prompt, 6 reference images, seed 121, 189 native frames, Wan2.2 VAE FP32, zero swap-out across all 4 nodes):
+The first row is the original three-process phase-separated v0 baseline; the remaining three rows execute **Stage A + Stage B + Stage C inside one persistent four-rank process** (identical 5-shot multimodal prompt, 6 reference images, seed 121, 189 native frames, Wan2.2 VAE FP32, zero new swap-out pages across all 4 nodes):
 
 | Run / Configuration | Valid Tokens | Cache Skips | Load | Stage A (Qwen) | Stage B (DiT) | Stage C (VAE) | **Total Wall** | Resident DiT / Rank | Worst Peak / Min Free | New Swap-Out |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -21,7 +21,7 @@ All 15-second runs below execute **Stage A + Stage B + Stage C inside one persis
 
 ### Six Core v1.0 Engineering Pillars
 
-1. **4-Node Bit-Exact Dense Weight Sharding (`FlatShards`, `--shard-dense`)**: Shards `24.31 GiB` of replicated dense weights (`964` tensors across `pre`, layers `0–39`, `post`) across 4 nodes via synchronous 200 GbE CX7 `all_gather_into_tensor` (`998 ms/step` = **`0.63%`** of a 720p step, `23.39 GB/s` = `97.5%` CX7 line rate). Drops resident DiT from **`85.34 → 69.24 GiB/rank` (`-16.10 GiB/rank`)** while keeping boundary layers `0, 1, 38, 39` and all 36 `split_linear` projections in **original lossless BF16** (`max_abs = 0.0` byte-exact & forward-exact).
+1. **4-Node Bit-Exact Dense Weight Sharding (`FlatShards`, `--shard-dense`)**: Shards `24.31 GiB` of replicated dense weights (`964` tensors across `pre`, layers `0–39`, `post`) across 4 nodes via synchronous 200 GbE CX7 `all_gather_into_tensor` (`998 ms/step` = **`0.63%`** of a 720p step; `19.57 GB/rank` transferred in `992.35 ms` warm median = **`19.73 GB/s`**, `78.9%` of nominal 200 Gb/s). Drops resident DiT from **`85.34 → 69.24 GiB/rank` (`-16.10 GiB/rank`)** while keeping boundary layers `0, 1, 38, 39` and all 36 `split_linear` projections in **original lossless BF16** (`max_abs = 0.0` byte-exact & forward-exact).
 2. **Mathematically Equivalent Fused Triton W4A16 MoE (`p0_route_fused.py`)**: Single-pass NVFP4 expert unpack + fused `gate_up + SwiGLU7` + direct-write `down` (`2.02×` single-layer routed speedup at `199,512` tokens, **`cos = 0.999999998`** vs unfused W4A16; `1.73×` end-to-end MoE speedup at 540p: `35.89 → 20.69 s/step`).
 3. **Same-Process 2-Layer Streaming BF16 Qwen3.5-27B TP-4 (`streaming_qwen_tp4.py`)**: Streams 2 layers at a time via zero-mmap `preadv` + `POSIX_FADV_DONTNEED` + encoder-only Wan2.2 VAE (`0.41 GiB`) while the DiT stays resident (`121.34 → 30.26–30.95 s`, **`4.0×`**, **`max_abs = 0.0`** bit-exact parity).
 4. **Multimodal-Protected Branchless SM121 Sparse Triton Attention (`sparse_attn_sm121.py`)**: `30%` block-sparse KV selection with exact mandatory protection for Audio/Text queries (`100%` dense BF16), first-frame I2V anchor, `[t-1, t+1]` local window, reference spans, and native learnable per-head attention sinks (`sigmoid(lse - sinks)`).
@@ -70,14 +70,18 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BENCHMARKS.md](docs/B
 
 Requires four Linux `aarch64` GB10 nodes with CUDA 13.0, PyTorch 2.13.0, Triton 3.7.1, Comfy Kitchen 0.2.31, Transformers 5.17.0, NCCL 2.31.2 (RoCEv2 over dual-port CX7 ring), and FFmpeg (H.264/AAC).
 
-### 1. Configure hosts & obtain external assets separately
+### 1. Clone, configure hosts & obtain external assets separately
 
 ```bash
+git clone https://github.com/Lemniscate-Commons/jubilant-train.git
+cd jubilant-train
 cp configs/cluster.example.env configs/cluster.env
 # Edit configs/cluster.env on each host in physical CX7 ring order (ranks 0..3).
 source scripts/env.sh
 bash scripts/setup_upstream.sh --instructions
 ```
+
+Verify shard 41 (`base/model-00041-of-00041.safetensors`, outside the 40-shard manifest subset) and `ear_vae/pretrained_weight/ear_vae_44k.pyt` (loaded by upstream `ear_vae.py` with `weights_only=False`) against trusted Hugging Face digests before running. Note that full TP-4 staging invokes `qwen_pack.py`, which requires `transformers` (included in the `[runtime]` extra, not `[quant]` alone).
 
 | Variable | Purpose |
 |---|---|
@@ -131,7 +135,7 @@ bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --s
     --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 
-The original three-process phase-separated launcher remains available as a reference control via `bash scripts/run_benchmark_540p.sh`.
+The original three-process phase-separated launcher remains available as a reference control via `bash scripts/run_benchmark_540p.sh --run-id demo540`.
 
 ## Documentation & Verification
 

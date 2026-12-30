@@ -5,10 +5,10 @@ source "$(dirname "$0")/env.sh"
 run_id=""
 config="$MAGI2_REPO/configs/sample_720p_i2av.example.json"
 image=""
-aspect="9:16"
-resolution="720p"
-seconds="15"
-fps="12.5"
+aspect=""
+resolution=""
+seconds=""
+fps=""
 keep_frac="0.30"
 cache_thresh="0.11"
 dry_run=0
@@ -26,19 +26,18 @@ while [[ $# -gt 0 ]]; do
         --keep-frac) keep_frac="$2"; shift 2 ;;
         --cache-thresh) cache_thresh="$2"; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
+        --run-dir|--run-dir=*) echo "Use --run-id instead of --run-dir" >&2; exit 2 ;;
         *) extra+=("$1"); shift ;;
     esac
 done
 
 [[ -n $run_id ]] || { echo "--run-id is required" >&2; exit 2; }
+[[ $run_id =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid --run-id (use [a-zA-Z0-9_-]+)" >&2; exit 2; }
 run_dir="$MAGI2_RUN_DIR/$run_id"
+
 args=(
     --config "$config"
     --run-dir "$run_dir"
-    --resolution "$resolution"
-    --aspect "$aspect"
-    --seconds "$seconds"
-    --fps "$fps"
     --shard-dense
     --split-dtype bf16
     --keep-frac "$keep_frac"
@@ -46,9 +45,12 @@ args=(
     --cache-steps 6 8 10 12
     --cache-thresh "$cache_thresh"
 )
-if [[ -n $image ]]; then
-    args+=(--image "$image")
-fi
+# Only forward explicit CLI overrides so JSON config values are preserved by default.
+[[ -n $resolution ]] && args+=(--resolution "$resolution")
+[[ -n $aspect ]] && args+=(--aspect "$aspect")
+[[ -n $seconds ]] && args+=(--seconds "$seconds")
+[[ -n $fps ]] && args+=(--fps "$fps")
+[[ -n $image ]] && args+=(--image "$image")
 if [[ ${#extra[@]} -gt 0 ]]; then
     args+=("${extra[@]}")
 fi

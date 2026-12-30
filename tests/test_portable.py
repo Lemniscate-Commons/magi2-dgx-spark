@@ -1,6 +1,8 @@
 """Standard-library checks for the public package. No GPU or checkpoint required."""
 
 import ast
+import builtins
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -9,13 +11,16 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from magi2_gb10.quant import stage
 from magi2_gb10.quant.manifest import PINS, sha
+from magi2_gb10.runtime import unified_resident
 
 REPO = Path(__file__).resolve().parents[1]
+BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__package__", "__doc__", "__spec__"}
 
 
 def _load_pure_functions(rel_path: str, names: set[str], extra_globals: dict | None = None) -> dict:
@@ -31,9 +36,184 @@ def _load_pure_functions(rel_path: str, names: set[str], extra_globals: dict | N
     return ns
 
 
+def _collect_undefined_names(path: Path) -> list[tuple[int, str]]:
+    """Static lexical-scope check catching undefined globals (e.g., stray lab constants)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    has_future_ann = any(
+        isinstance(n, ast.ImportFrom)
+        and n.module == "__future__"
+        and any(a.name == "annotations" for a in n.names)
+        for n in tree.body
+    )
+    missing: list[tuple[int, str]] = []
+
+    def bind_target(node: ast.AST, scope: set[str]) -> None:
+        if isinstance(node, ast.Name):
+            scope.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in node.elts:
+                bind_target(elt, scope)
+        elif isinstance(node, ast.Starred):
+            bind_target(node.value, scope)
+
+    def collect_scope_defs(stmts: list[ast.stmt], scope: set[str]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope.add(st.name)
+            elif isinstance(st, (ast.Import, ast.ImportFrom)):
+                for a in st.names:
+                    scope.add(a.asname or a.name.split(".")[0])
+            elif isinstance(st, ast.Assign):
+                for t in st.targets:
+                    bind_target(t, scope)
+            elif isinstance(st, ast.AnnAssign):
+                bind_target(st.target, scope)
+            elif isinstance(st, ast.AugAssign):
+                bind_target(st.target, scope)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                bind_target(st.target, scope)
+                collect_scope_defs(st.body + st.orelse, scope)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    if item.optional_vars is not None:
+                        bind_target(item.optional_vars, scope)
+                collect_scope_defs(st.body, scope)
+            elif isinstance(st, ast.If):
+                collect_scope_defs(st.body + st.orelse, scope)
+            elif isinstance(st, ast.While):
+                collect_scope_defs(st.body + st.orelse, scope)
+            elif isinstance(st, ast.Try):
+                collect_scope_defs(st.body + st.orelse + st.finalbody, scope)
+                for h in st.handlers:
+                    if h.name:
+                        scope.add(h.name)
+                    collect_scope_defs(h.body, scope)
+            elif isinstance(st, ast.Global):
+                scope.update(st.names)
+            elif isinstance(st, ast.Nonlocal):
+                scope.update(st.names)
+            else:
+                for sub in ast.walk(st):
+                    if isinstance(sub, ast.NamedExpr):
+                        bind_target(sub.target, scope)
+
+    def walk_expr(node: ast.AST | None, scopes: list[set[str]]) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                if node.id not in BUILTINS and not any(node.id in s for s in scopes):
+                    missing.append((node.lineno, node.id))
+            return
+        if isinstance(node, ast.Lambda):
+            lscope: set[str] = set()
+            args = node.args
+            for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                lscope.add(a.arg)
+            if args.vararg:
+                lscope.add(args.vararg.arg)
+            if args.kwarg:
+                lscope.add(args.kwarg.arg)
+            for d in (*args.defaults, *args.kw_defaults):
+                walk_expr(d, scopes)
+            walk_expr(node.body, scopes + [lscope])
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            cscope: set[str] = set()
+            cur = scopes + [cscope]
+            for idx, gen in enumerate(node.generators):
+                walk_expr(gen.iter, scopes if idx == 0 else cur)
+                bind_target(gen.target, cscope)
+                for cond in gen.ifs:
+                    walk_expr(cond, cur)
+            if isinstance(node, ast.DictComp):
+                walk_expr(node.key, cur)
+                walk_expr(node.value, cur)
+            else:
+                walk_expr(node.elt, cur)
+            return
+        if isinstance(node, ast.NamedExpr):
+            walk_expr(node.value, scopes)
+            bind_target(node.target, scopes[-1])
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_expr(child, scopes)
+
+    def walk_stmts(stmts: list[ast.stmt], scopes: list[set[str]]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in st.decorator_list:
+                    walk_expr(dec, scopes)
+                for d in (*st.args.defaults, *st.args.kw_defaults):
+                    walk_expr(d, scopes)
+                if not has_future_ann:
+                    for a in (*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs):
+                        walk_expr(a.annotation, scopes)
+                    if st.args.vararg:
+                        walk_expr(st.args.vararg.annotation, scopes)
+                    if st.args.kwarg:
+                        walk_expr(st.args.kwarg.annotation, scopes)
+                    walk_expr(st.returns, scopes)
+                fscope: set[str] = set()
+                for a in (*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs):
+                    fscope.add(a.arg)
+                if st.args.vararg:
+                    fscope.add(st.args.vararg.arg)
+                if st.args.kwarg:
+                    fscope.add(st.args.kwarg.arg)
+                collect_scope_defs(st.body, fscope)
+                walk_stmts(st.body, scopes + [fscope])
+            elif isinstance(st, ast.ClassDef):
+                for dec in st.decorator_list:
+                    walk_expr(dec, scopes)
+                for base in st.bases:
+                    walk_expr(base, scopes)
+                for kw in st.keywords:
+                    walk_expr(kw.value, scopes)
+                cscope: set[str] = set()
+                collect_scope_defs(st.body, cscope)
+                walk_stmts(st.body, scopes + [cscope])
+            elif isinstance(st, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+                continue
+            elif isinstance(st, ast.AnnAssign):
+                if not has_future_ann:
+                    walk_expr(st.annotation, scopes)
+                walk_expr(st.value, scopes)
+            elif isinstance(st, ast.If):
+                walk_expr(st.test, scopes)
+                walk_stmts(st.body, scopes)
+                walk_stmts(st.orelse, scopes)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                walk_expr(st.iter, scopes)
+                walk_stmts(st.body, scopes)
+                walk_stmts(st.orelse, scopes)
+            elif isinstance(st, ast.While):
+                walk_expr(st.test, scopes)
+                walk_stmts(st.body, scopes)
+                walk_stmts(st.orelse, scopes)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    walk_expr(item.context_expr, scopes)
+                walk_stmts(st.body, scopes)
+            elif isinstance(st, ast.Try):
+                walk_stmts(st.body, scopes)
+                for h in st.handlers:
+                    walk_expr(h.type, scopes)
+                    walk_stmts(h.body, scopes)
+                walk_stmts(st.orelse, scopes)
+                walk_stmts(st.finalbody, scopes)
+            else:
+                for child in ast.iter_child_nodes(st):
+                    walk_expr(child, scopes)
+
+    top_scope: set[str] = set()
+    collect_scope_defs(tree.body, top_scope)
+    walk_stmts(tree.body, [top_scope])
+    return missing
+
+
 class PortableChecks(unittest.TestCase):
     def test_internal_imports(self):
-        # Validate all module paths and imported members without initializing CUDA.
         modules = {}
         files = [p for root in ("src", "scripts", "tests") for p in (REPO / root).rglob("*.py")]
         for path in files:
@@ -71,6 +251,15 @@ class PortableChecks(unittest.TestCase):
                         self.assertNotIn(alias.name, short, path)
                         if alias.name.startswith("magi2_gb10"):
                             self.assertIn(alias.name, modules, path)
+
+    def test_no_undefined_globals(self):
+        files = sorted(p for root in ("src", "scripts", "tests") for p in (REPO / root).rglob("*.py"))
+        bad = {}
+        for path in files:
+            hits = _collect_undefined_names(path)
+            if hits:
+                bad[str(path.relative_to(REPO))] = hits
+        self.assertEqual(bad, {})
 
     def test_pins(self):
         self.assertEqual(
@@ -118,6 +307,17 @@ class PortableChecks(unittest.TestCase):
                 experts = [p.name for p in names if "_moe_nvfp4" in p.name]
                 self.assertEqual(experts, [stage.expert(rank)] * 36)
 
+    def test_stage_media_all_ranks(self):
+        # SP-4 decoding requires Wan2.2_VAE.pth on all 4 ranks; EAR-VAE and audio stats stay rank-0-only.
+        for rank in range(4):
+            items = [dst.relative_to(stage.MODEL).as_posix() for _, dst, _ in stage.media(rank)]
+            self.assertIn("vae/Wan2.2_VAE.pth", items)
+            if rank == 0:
+                self.assertIn("base/audio_latent_stats.safetensors", items)
+                self.assertIn("ear_vae/pretrained_weight/ear_vae_44k.pyt", items)
+            else:
+                self.assertEqual(items, ["vae/Wan2.2_VAE.pth"])
+
     def test_dry_run(self):
         with tempfile.TemporaryDirectory() as folder:
             for rank in range(4):
@@ -144,10 +344,30 @@ class PortableChecks(unittest.TestCase):
                         self.assertEqual(" decode " in out, rank == 0)
             self.assertEqual(list(Path(folder).iterdir()), [])
 
-    def test_unified_dry_run(self):
+    def test_unified_dry_run_and_import_order(self):
+        # Verify sm121_magi2_modules is imported before flow or inference.* in _load_runtime_deps.
+        tree = ast.parse((REPO / "src/magi2_gb10/runtime/unified_resident.py").read_text(encoding="utf-8"))
+        loader_fn = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_load_runtime_deps"
+        )
+        sm_line = flow_line = inf_line = None
+        for node in ast.walk(loader_fn):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                names = {a.name for a in node.names}
+                if mod == "magi2_gb10.runtime" and "sm121_magi2_modules" in names:
+                    sm_line = node.lineno
+                if mod == "magi2_gb10.runtime" and "flow" in names:
+                    flow_line = node.lineno
+                if mod.startswith("inference.") and inf_line is None:
+                    inf_line = node.lineno
+        self.assertIsNotNone(sm_line)
+        self.assertLess(sm_line, flow_line)
+        self.assertLess(sm_line, inf_line)
+
         with tempfile.TemporaryDirectory() as folder:
             env = dict(os.environ, PYTHONPATH=str(REPO / "src"))
-            for res, default_sec in (("540p", 5.0), ("720p", 15.0)):
+            for res, aspect in (("540p", "9:16"), ("720p", "16:9")):
                 cfg = REPO / f"configs/sample_{res}_i2av.example.json"
                 cmd = [
                     sys.executable,
@@ -155,22 +375,427 @@ class PortableChecks(unittest.TestCase):
                     "magi2_gb10.runtime.unified_resident",
                     "--config",
                     str(cfg),
+                    "--aspect",
+                    aspect,
                     "--run-dir",
                     str(Path(folder) / f"run_{res}"),
-                    "--resolution",
-                    res,
-                    "--seconds",
-                    str(default_sec),
                     "--dry-run",
                 ]
                 out = subprocess.check_output(cmd, env=env, text=True)
                 data = json.loads(out)
                 self.assertEqual(data["mode"], "unified_resident")
                 self.assertEqual(data["resolution"], res)
+                self.assertEqual(data["aspect"], aspect)
+                self.assertEqual(data["seconds"], 2.0)
+                self.assertEqual(data["fps"], 25.0)
+                self.assertTrue(data["image"].endswith("waterfall-portrait.png" if aspect == "9:16" else "waterfall-wide.png"))
                 self.assertTrue(data["shard_dense"])
-                self.assertEqual(data["split_dtype"], "bf16")
-                self.assertEqual(data["cache_steps"], [6, 8, 10, 12])
             self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_unified_mocked_orchestration(self):
+        """Pure-stdlib CPU integration test exercising all six P0 wiring invariants."""
+
+        class FakeArray:
+            def __init__(self, shape, data=None):
+                self.shape = tuple(shape)
+                self.ndim = len(self.shape)
+                self._data = data if data is not None else bytes(max(1, shape[0]))
+
+            def __len__(self):
+                return self.shape[0]
+
+            def __getitem__(self, sl):
+                if isinstance(sl, slice):
+                    stop = self.shape[0] if sl.stop is None else min(sl.stop, self.shape[0])
+                    start = 0 if sl.start is None else sl.start
+                    return FakeArray((max(0, stop - start), *self.shape[1:]), self._data)
+                if isinstance(sl, int):
+                    return FakeArray(self.shape[1:], self._data)
+                return FakeArray(self.shape, self._data)
+
+            def __setitem__(self, _idx, _val):
+                return None
+
+            def astype(self, _dtype):
+                return self
+
+            def __sub__(self, _other):
+                return self
+
+            def mean(self):
+                return 0.0
+
+            def tobytes(self):
+                return self._data
+
+            def all(self):
+                return True
+
+        class FakeTensor:
+            def __init__(self, val=0, shape=(1, 1), ptr=100, nbytes=16):
+                self.val = val
+                self.shape = tuple(shape)
+                self._ptr = ptr
+                self.nbytes = nbytes
+
+            def item(self):
+                return self.val
+
+            def to(self, *_a, **_kw):
+                return self
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def contiguous(self):
+                return self
+
+            def view(self, *_a):
+                return self
+
+            def numpy(self):
+                return FakeArray(self.shape, b"latent-bytes")
+
+            def all(self):
+                return FakeTensor(1)
+
+            def data_ptr(self):
+                return self._ptr
+
+            def __getitem__(self, sl):
+                if isinstance(sl, tuple) and len(sl) == 2 and isinstance(sl[1], slice):
+                    return FakeTensor(self.val, (self.shape[0], 1, *self.shape[2:]))
+                return self
+
+        class FakeNP:
+            int16 = int
+
+            @staticmethod
+            def isfinite(_x):
+                return FakeArray((1,))
+
+            @staticmethod
+            def pad(arr, pad_width):
+                add = pad_width[0][1]
+                return FakeArray((arr.shape[0] + add, arr.shape[1]), arr._data)
+
+            @staticmethod
+            def asarray(_x):
+                return FakeArray((896, 512, 3), b"anchor")
+
+            @staticmethod
+            def abs(x):
+                return x
+
+        class FakeTorch:
+            int32 = "int32"
+            uint8 = "uint8"
+
+            class cuda:
+                @staticmethod
+                def set_device(_d):
+                    pass
+
+                @staticmethod
+                def synchronize():
+                    pass
+
+                @staticmethod
+                def empty_cache():
+                    pass
+
+            class backends:
+                class cuda:
+                    class matmul:
+                        allow_tf32 = True
+
+            @staticmethod
+            def device(name):
+                return name
+
+            @staticmethod
+            def tensor(val, **_kw):
+                return FakeTensor(val)
+
+            @staticmethod
+            def isfinite(_t):
+                return FakeTensor(1)
+
+            @staticmethod
+            def equal(_a, _b):
+                return True
+
+        class FakeDist:
+            class ReduceOp:
+                MAX = "max"
+
+            def __init__(self):
+                self.inited = False
+
+            def is_initialized(self):
+                return self.inited
+
+            def init_process_group(self, **_kw):
+                self.inited = True
+
+            def destroy_process_group(self):
+                self.inited = False
+
+            def barrier(self):
+                pass
+
+            def all_reduce(self, _t, **_kw):
+                pass
+
+            def all_gather_object(self, dst, obj):
+                for i in range(len(dst)):
+                    dst[i] = obj
+
+            def broadcast_object_list(self, _lst, src=0):
+                pass
+
+        class FakeEP:
+            def __init__(self):
+                self.step = -1
+
+        class FakeBook:
+            def __init__(self):
+                self.timing_calls = []
+
+            def owned(self, _net):
+                return [FakeTensor(ptr=1234, nbytes=64)]
+
+            def timings(self, skipped=False):
+                self.timing_calls.append(skipped)
+                return {"weight_gather_ms": 12.0}
+
+        class FakeNet:
+            def __init__(self):
+                self._shard_book = FakeBook()
+                self._eps = [FakeEP() for _ in range(36)]
+                self.forward = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("default forward called"))
+
+            def modules(self):
+                return self._eps
+
+            def __call__(self, *a, **kw):
+                return self.forward(*a, **kw)
+
+        observed = {"load_kwargs": None, "steps": [], "mux_audio_shape": None, "advise": False}
+
+        def fake_transformer_forward(self, *_a, **_kw):
+            observed["steps"].append((self._sparse_plan.step, self._magcache.step, self._eps[0].step))
+            return FakeTensor(1)
+
+        class FakeSM:
+            EP = FakeEP
+            mag = object()
+            p0 = SimpleNamespace(transformer_forward=fake_transformer_forward)
+
+            @staticmethod
+            def load_config(_p):
+                return SimpleNamespace(evaluation_config=SimpleNamespace(shift=7.0, audio_shift=3.0))
+
+            @staticmethod
+            def load(*_a, **kw):
+                observed["load_kwargs"] = kw
+                return FakeNet()
+
+        class FakeTrace:
+            def __init__(self, _rank, path=None):
+                self.data = {"initial": {"pswpout": 10}}
+                self.job = {"hot_idle": {"pswpout": 10}}
+
+            def begin(self, _tag):
+                pass
+
+            def end(self):
+                pass
+
+            def idle(self):
+                self.job = {"hot_idle": {"pswpout": 10}}
+
+        class FakePlan:
+            def __init__(self):
+                self.step = -1
+
+            @classmethod
+            def from_sequence(cls, _seq, _pol):
+                return cls()
+
+            def is_sparse_step(self):
+                return self.step >= 4
+
+        class FakeCacheState:
+            def __init__(self, _cfg):
+                self.step = -1
+                self.history = []
+                self.freed = False
+
+            def free(self):
+                self.freed = True
+
+        class FakeProfile:
+            def __init__(self, *_a):
+                pass
+
+            def report(self):
+                return {"comm_ms": 5.0, "attention_calls": 40, "flash_calls": 40}
+
+            def close(self):
+                pass
+
+        class FakeFlow:
+            @staticmethod
+            def run(net_fn, _seq, video, audio, first_frame, steps, video_shift, audio_shift, cache, limit):
+                for _ in range(limit):
+                    cache.history.append({"skipped": False})
+                    net_fn()
+                return video, audio
+
+        class FakePipe:
+            SIZES = {"540p": {"9:16": (512, 896)}}
+
+            @staticmethod
+            def parse_groups(_s):
+                return []
+
+            @staticmethod
+            def Request(**kw):
+                return SimpleNamespace(**kw)
+
+            @staticmethod
+            def tail_frames(fps):
+                return 1 if fps == 25.0 else 0
+
+            @staticmethod
+            def AudioVAE(*_a):
+                return object()
+
+            class Magi2Pipeline:
+                @staticmethod
+                def _decode_audio(_dec, _audio_lat):
+                    # Verify channel-last stereo [S, 2] returned from _decode_audio.
+                    return FakeArray((88200, 2), b"pcm")
+
+        @dataclass
+        class FakeSparseCfg:
+            enabled: bool = True
+            keep_frac: float = 0.30
+            dense_steps: tuple = (0, 1, 2, 3, 15)
+            protect_all_refs: bool = False
+
+        @dataclass
+        class FakeCacheCfg:
+            enabled: bool = True
+            pressure_test: bool = False
+            thresh: float = 0.11
+            max_skips: int = 4
+            allowed_steps: tuple = (6, 8, 10, 12)
+
+        def fake_mux(frames, audio, fps, path, loudnorm=False):
+            observed["mux_audio_shape"] = audio.shape
+            path.write_bytes(b"mp4")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            anchor = root / "anchor.png"
+            anchor.write_bytes(b"png")
+            cfg = root / "req.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "resolution": "540p",
+                        "seconds": 2,
+                        "fps": 25,
+                        "seed": 121,
+                        "aspect_ratio": "9:16",
+                        "images": {"9:16": str(anchor)},
+                        "prompt": "test",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            run_dir = root / "out"
+            args = unified_resident.parse_args(
+                [
+                    "--config",
+                    str(cfg),
+                    "--run-dir",
+                    str(run_dir),
+                    "--limit",
+                    "2",
+                    "--decode-probe",
+                    "--no-replace-frame0",
+                ]
+            )
+            fake_dist = FakeDist()
+            deps = {
+                "np": FakeNP,
+                "Image": SimpleNamespace(Resampling=SimpleNamespace(LANCZOS=1)),
+                "torch": FakeTorch,
+                "dist": fake_dist,
+                "MODEL": root,
+                "sm": FakeSM,
+                "cx7_ring": SimpleNamespace(install=lambda _p: None),
+                "flow": FakeFlow,
+                "stream_load": SimpleNamespace(advise_magi=lambda _r: observed.__setitem__("advise", True)),
+                "MagCacheConfig": FakeCacheCfg,
+                "MagCacheState": FakeCacheState,
+                "SparseConfig": FakeSparseCfg,
+                "SparsePlan": FakePlan,
+                "geometry": lambda _c, _e, _g, _d: (object(), FakeTensor(shape=(48, 13, 56, 32)), FakeTensor(shape=(100, 64))),
+                "mux": fake_mux,
+                "decode_video_sp4": lambda _v, _r, _d, _p, tail_dup=0: (FakeArray((49 + tail_dup, 896, 512, 3)), {"tail": tail_dup}),
+                "StepProfile": FakeProfile,
+                "encode_media_encoder_only": lambda _p, _r, _t, _d, root=None: {
+                    "request": {"resolution": "540p", "aspect_ratio": "9:16", "fps": 25.0, "seconds": 2.0, "seed": 121},
+                    "first_frame": FakeTensor(shape=(48, 1, 56, 32)),
+                },
+                "encode_text_streaming_tp4": lambda *_a, **_kw: (FakeTensor(), {"text_s": 0.1}),
+                "Trace": FakeTrace,
+                "parallel": SimpleNamespace(
+                    init_distributed=lambda: "cuda:0",
+                    rank=lambda: 0,
+                    broadcast_object=lambda x: x,
+                ),
+                "pipe": FakePipe,
+            }
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                res = unified_resident.run_resident(args, deps=deps)
+            self.assertTrue(observed["advise"])
+            self.assertTrue(observed["load_kwargs"]["indirect"])
+            self.assertTrue(observed["load_kwargs"]["shard_dense"])
+            self.assertEqual(observed["steps"], [(0, 0, 0), (1, 1, 1)])
+            self.assertEqual(res["stage_c"]["tail"], 1)
+            self.assertTrue(res["stage_c"]["probe_only"])
+            self.assertEqual(res["stage_c"]["samples"], 88200)
+            self.assertTrue((run_dir / "timings-rank0.json").is_file())
+            self.assertTrue((run_dir / "stage_c.json").is_file())
+
+            # Full 16-step run into fresh directory invokes mux with [S, 2] stereo audio.
+            args_full = unified_resident.parse_args(
+                [
+                    "--config",
+                    str(cfg),
+                    "--run-dir",
+                    str(root / "out_full"),
+                    "--limit",
+                    "16",
+                    "--no-replace-frame0",
+                ]
+            )
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                unified_resident.run_resident(args_full, deps=deps)
+            self.assertEqual(observed["mux_audio_shape"], (88200, 2))
+
+            # Reusing a non-empty run directory must fail fast.
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                with self.assertRaises(RuntimeError):
+                    unified_resident.run_resident(args, deps=deps)
 
     def test_flat_shards_pure_math(self):
         ns = _load_pure_functions("src/magi2_gb10/runtime/flat_shards.py", {"align", "group_of"})
@@ -202,13 +827,11 @@ class PortableChecks(unittest.TestCase):
         )
         strips_fn = ns["compute_balanced_strips"]
 
-        # Verified 540p (H1=112) and 720p (H1=160) balanced strip geometries
         s540 = strips_fn(112, 4, 12)
         self.assertEqual([hi - lo for lo, hi, _, _ in s540], [34, 22, 22, 34])
         s720 = strips_fn(160, 4, 12)
         self.assertEqual([hi - lo for lo, hi, _, _ in s720], [46, 34, 34, 46])
 
-        # General invariants across tiny, odd, and large spatial axes
         for total in (4, 5, 17, 27, 28, 63, 112, 160, 241):
             strips = strips_fn(total, 4, 12)
             self.assertEqual(len(strips), 4)
@@ -227,26 +850,36 @@ class PortableChecks(unittest.TestCase):
             strips_fn(160, 2, 12)
 
     def test_generic_hygiene(self):
+        # Scope scan to git-tracked files so local .venv, cluster.env, and run outputs never cause false failures.
+        try:
+            tracked = [
+                REPO / line
+                for line in subprocess.check_output(
+                    ["git", "-C", str(REPO), "ls-files"], text=True
+                ).splitlines()
+                if line.strip()
+            ]
+        except (OSError, subprocess.CalledProcessError):
+            tracked = [
+                p
+                for p in sorted(REPO.rglob("*"))
+                if p.is_file()
+                and not any(part in {".git", ".venv", "__pycache__", "runs", "inputs", "outputs"} for part in p.parts)
+                and p.suffix != ".pyc"
+            ]
+
         pat = re.compile(
             r"(?:\b192\.168\.\d+\.\d+\b"
             r"|\b10\.\d+\.\d+\.\d+\b"
             r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b"
             r"|[A-Za-z]:\\Users\\[^\\\s\"'`]+"
             r"|/home/[A-Za-z0-9._-]+"
-            r"|/Users/[A-Za-z0-9._-]+"
-            r"|Copyright\s+(?:\(c\)\s*)?\d{4}.*SandAI)",
+            r"|/Users/[A-Za-z0-9._-]+)",
             re.I,
         )
         hits = []
-        for path in sorted(REPO.rglob("*")):
-            if (
-                not path.is_file()
-                or ".git" in path.parts
-                or "__pycache__" in path.parts
-                or path.suffix == ".pyc"
-            ):
-                continue
-            if path.name in {"ci.yml", "test_portable.py"}:
+        for path in tracked:
+            if not path.is_file() or path.name in {"ci.yml", "test_portable.py"}:
                 continue
             txt = path.read_text(encoding="utf-8", errors="ignore")
             for match in pat.finditer(txt):

@@ -63,7 +63,7 @@ The v0 MoE path unpacked NVFP4 expert weights into temporary buffers, ran separa
 - **v1.0 fused path**:
   1. Computes exact FP32 routing (`bmm` + sigmoid + bias + top-8 + renormalization; identical indices and probabilities to the reference `einsum`).
   2. Groups routed tokens per expert inside sequence blocks (`block_s = 100,000` in v1.0; `1` block at 540p `112,728`, `2` blocks at 720p `199,512`), unpacking each 8-expert tile **once** into a bounded workspace.
-  3. Launches a fused Triton `gate_up + SwiGLU7` kernel (`BLOCK_K = 32`, `num_stages = 3`, `schedule="k32wide"`) with zero intermediate `gate/up` allocation, followed by a direct-write `down` GEMM and conflict-free gather (`min_cos = 0.999999998` vs unfused W4A16; `2.023×` single-layer routed speedup at `199,512` tokens).
+  3. Launches a fused Triton `gate_up + SwiGLU7` kernel (`BLOCK_K = 32`, `num_stages = 3`, `schedule="k32"`, `indirect=True`) with zero intermediate `gate/up` allocation, followed by a direct-write `down` GEMM and conflict-free gather (`min_cos = 0.999999998` vs unfused W4A16; `2.023×` single-layer routed speedup at `199,512` tokens).
 
 ### Fused SM121 Pre/Post/mHC Kernels (`runtime/p0_kernels.py`)
 Triton kernels fuse 4-stream manifold-constrained hyper-connection (`mHC`) mixing with 20 Sinkhorn-Knopp iterations, RMSNorm + QK-Norm + 96-dim FourierRoPE, SwiGLU7, and in-place residual updates. Outer dense MLPs (`layers 0, 1, 38, 39`) chunk rows to cap peak activation memory.
@@ -79,11 +79,11 @@ At `199,509` tokens (720p 15 s), full FlashAttention accounts for `152.8 s/step`
   5. **Native virtual attention sinks**: The branchless Triton sparse kernel computes exact online softmax `LSE` and applies MAGI-2's `sigmoid(lse - sinks[h])` scaling natively.
 
 ### FP8 Log-SNR Secant `MagCache` (`runtime/magcache.py`, `runtime/snapshot.py`, `runtime/flow.py`)
-Clean-room Apache-2.0 implementation of residual step caching with multimodal safety firewalls:
-- **Layer-0 probe gating**: On candidate skip steps (default `[6, 8, 10, 12]`), all 4 ranks evaluate `pre_adapter + Layer 0`, compute relative video and audio velocity drift against the previous step, synchronize `max(rel, video_err, audio_err)` across ranks via `all_reduce(MAX)`, and skip layers `1..38` only when below `thresh` (`0.11`). Skipped steps still execute Layer 39 + `post_adapter` (`6.35 s` vs `117.39 s` at 720p).
+Independent Apache-2.0 implementation of residual step caching with multimodal safety firewalls:
+- **Layer-0 probe gating**: On candidate skip steps (default `[6, 8, 10, 12]`), all 4 ranks evaluate `pre_adapter + Layer 0`, accumulate per-modality squared norms globally via `dist.all_reduce(stats)`, compute `budget = max(rel, video_err, audio_err)` locally, verify unanimous rank agreement via a second `dist.all_reduce(flag)`, and skip layers `1..38` only when below `thresh` (`0.11`). Skipped steps still execute Layer 39 + `post_adapter` (`6.35 s` vs `117.39 s` at 720p).
 - **Hard firewalls**: Early/late steps `[0, 1, 2, 3, 14, 15]` are never skipped; `max_consec = 1` forbids consecutive skips.
 - **FP8 block-scaled residual snapshots (`snapshot.py`)**: Video velocity residuals are stored in FP8 E4M3 with 128-element FP32 block scales while audio/text tails stay in BF16—saving **`3.32 GiB/rank`** at 720p vs three full BF16 snapshots.
-- **Log-SNR secant extrapolation**: Extrapolates skipped video/audio residuals separately along `log((1 - t) / t)` (`alpha = 0.80`, ratio cap `2.0`), with a `0.70` video-only secant correction on the first active step after a skip.
+- **Log-SNR secant extrapolation**: Extrapolates skipped **generated video rows** along `log((1 - t) / t)` (`alpha = 0.80`, ratio cap `2.0`), while held first-frame anchor, reference, audio, and text rows use scalar scaling without secant extrapolation, paired with a `0.70` video-only secant correction on the first active step after a skip.
 
 ## 5. Stage C · 4-Node SP-4 `Wan2.2_VAE FP32` Strip Decoder (`runtime/stage_c_sp4_decode.py`)
 
@@ -104,8 +104,8 @@ Decoding `189` native 720p frames in FP32 on a single rank takes `>150 s` and ri
 
 ## 7. Failure Boundaries & Safety Contracts
 
-- **Zero-swap contract**: `runtime/telemetry.py` samples `/proc/meminfo` and `/proc/vmstat` every `50 ms`; production runs verify `delta pswpout == 0` and `VmSwap == 0` on all four ranks.
-- **Pointer-stability contract**: `unified_resident.py` hashes owned tensor `(data_ptr, nbytes)` fingerprints after load, after Stage B, and after Stage C; any unexpected reallocation fails fast.
-- **Clean staging**: `scripts/stage_ep4_cluster.py` refuses conflicting existing targets, validates prefix SHA-256 before resuming `.part` files, and requires separate user verification of shard 41 (not listed in the v0 40-shard manifest).
-- **Direct I/O fallback**: On filesystems without `O_DIRECT` support, set `MAGI_IO_DIRECT=0` before launch and record the setting alongside benchmark logs.
-- **Legacy 3-process reference**: `scripts/run_benchmark_540p.sh` (`stage_a_encode.py` → `stage_b_dit_ep4.py` → `stage_c_decode.py`) remains intact as a process-isolated reference control.
+- **Zero-swap contract**: `runtime/telemetry.py` samples `/proc/meminfo` and `/proc/vmstat` every `50 ms`; `unified_resident.py` enforces `delta pswpout == 0` across all four ranks after every phase (override only with `--allow-swap`).
+- **Pointer-stability contract**: `unified_resident.py` hashes owned tensor `(data_ptr, nbytes)` fingerprints after load, Stage A, Stage B, and Stage C; any unexpected reallocation fails fast.
+- **Clean staging**: `scripts/stage_ep4_cluster.py` stages `vae/Wan2.2_VAE.pth` onto all four ranks (required for SP-4 decoding) while keeping EAR-VAE and audio stats rank-0-only, refuses conflicting existing targets, validates prefix SHA-256 before resuming `.part` files, and requires separate user verification of shard 41 and `ear_vae_44k.pyt`.
+- **Direct I/O fallback**: On filesystems without `O_DIRECT` support, set `MAGI_IO_DIRECT=0` before launch (`cluster.example.env` preserves caller exports and `stream_load.py` logs a warning while falling back to buffered `preadv`).
+- **Legacy 3-process reference**: `scripts/run_benchmark_540p.sh --run-id <id>` (`stage_a_encode_tp4.py` → `stage_b_dit_ep4.py` → `stage_c_decode.py`) remains intact as a process-isolated reference control.

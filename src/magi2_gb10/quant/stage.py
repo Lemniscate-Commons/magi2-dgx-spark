@@ -220,10 +220,19 @@ def plan(rank):
     yield CONFIG, Path("base/config.json"), None
 
 
-def media():
+def media(rank=0):
+    """Yield media codec files required on this rank.
+
+    Wan2.2_VAE.pth is staged on all 4 ranks for SP-4 strip decoding; EAR-VAE,
+    audio statistics, and optional TurboVAED stay rank-0-only.
+    """
+    yield ROOT / "vae/Wan2.2_VAE.pth", MODEL / "vae/Wan2.2_VAE.pth", PINS.get(
+        "vae/Wan2.2_VAE.pth", (None, None)
+    )[1]
+    if rank != 0:
+        return
     for name in (
         "base/audio_latent_stats.safetensors",
-        "vae/Wan2.2_VAE.pth",
         "ear_vae/pretrained_weight/ear_vae_44k.pyt",
         "turbo_vae/config.json",
         "turbo_vae/model.safetensors",
@@ -238,8 +247,7 @@ def stage(rank, dry_run):
     encoder = ROOT / "text_encoder"
     tp = dest / "text_encoder_tp4"
     jobs = [(src, dest / rel, digest) for src, rel, digest in plan(rank)]
-    if rank == 0:
-        jobs.extend(media())
+    jobs.extend(media(rank))
     for src in sorted(encoder.iterdir()):
         if (
             src.is_file()

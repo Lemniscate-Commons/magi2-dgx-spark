@@ -1,10 +1,10 @@
 MAGI-2 on four GB10 nodes (magi2-4xgb10)
 Copyright 2026 MAGI-2 GB10 Contributors
 
-Apache License 2.0 applies ONLY to the original clean-room code authored
-in this repository. This independent project integrates with SandAI MAGI-2
-at runtime by importing a user-supplied separate checkout. SandAI does not
-sponsor or endorse this project.
+Apache License 2.0 applies ONLY to the code authored in this repository and
+Apache-2.0-licensed adaptations noted below. This independent project
+integrates with SandAI MAGI-2 at runtime by importing a user-supplied
+separate checkout. SandAI does not sponsor or endorse this project.
 
 SandAI MAGI-2 inference code, checkpoints, and locally quantized derivative
 shards remain subject to the MAGI Model Community License Agreement v1.0
@@ -12,15 +12,18 @@ and applicable third-party notices. Commercial use of MAGI materials
 requires a separate written license from SandAI. The Apache-2.0 license
 here grants no rights to SandAI MAGI materials.
 
-Published Wan2.2 VAE latent channel statistics (48-channel mean/std) and
-runtime decoder integration reference Alibaba Wan Team's Wan2.2 VAE
-(Apache-2.0).
+Wan2.2 VAE Adaptation Notice (src/magi2_gb10/runtime/stage_c_sp4_decode.py):
+  Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+  Modifications Copyright (c) 2025-2026 SandAI. All Rights Reserved.
+  Licensed under the Apache License, Version 2.0.
+  Spatial halo strip partitioning adaptation (SP-4 Decoder3d forward loop and
+  published 48-channel latent mean/std statistics) by MAGI-2 GB10 Contributors.
 
-Acknowledgments include Qwen3.5 (Apache-2.0), Wan2.2 VAE (Apache-2.0),
+Additional acknowledgments: Qwen3.5 (Apache-2.0), Wan2.2 VAE (Apache-2.0),
 EAR-VAE (Apache-2.0), Comfy Kitchen (Apache-2.0), SageAttention (Apache-2.0),
 FlashInfer (Apache-2.0), PyTorch (BSD-3-Clause), Triton (MIT), LightX2V
-(Apache-2.0), DeepSeek mHC research, Practical-RIFE / rife-ncnn-vulkan
-(MIT, optional external post-processing), and public Log-SNR/secant caching
-research (clean-room implementation; no code copied from MAGI-licensed
+(Apache-2.0), DeepSeek mHC research, Practical-RIFE / rife-ncnn-vulkan (MIT,
+optional external post-processing), and public Log-SNR/secant caching
+research (independent implementation; no code copied from MAGI-licensed
 downstream repositories). See THIRD_PARTY_LICENSES.md for exact sources
 and licensing boundaries.

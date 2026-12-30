@@ -207,7 +207,9 @@ def stream(model, files, targets, device, skip, rank=None, dense=False, book=Non
     stream.synchronize()
     global streamed
     streamed = {"direct_bytes": direct_bytes, "buffered_bytes": buffered_bytes}
-    if not direct or direct_bytes == 0:
-        raise RuntimeError("O_DIRECT required")
+    if direct and direct_bytes == 0:
+        raise RuntimeError("O_DIRECT required when MAGI_IO_DIRECT=1")
+    if not direct:
+        print("WARNING: MAGI_IO_DIRECT=0; falling back to buffered preadv", flush=True)
     print("IO byte counts", direct_bytes, buffered_bytes, flush=True)
     print("streamed bytes", sum(e[2].nbytes for e in entries), flush=True)

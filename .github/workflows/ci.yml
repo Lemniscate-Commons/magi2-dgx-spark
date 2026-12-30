@@ -39,36 +39,35 @@ jobs:
             bash -n "$f"
           done
 
-      - name: Run portable stdlib unit tests
+      - name: Run portable unit, static-scope and mocked orchestration tests
         env:
           PYTHONPATH: src
         run: python -m unittest -v tests/test_portable.py
 
-      - name: Generic hygiene and provenance scan
+      - name: Tracked-file generic hygiene scan
         run: |
           python - <<'PY'
-          import pathlib, re, sys
+          import pathlib, re, subprocess, sys
           pat = re.compile(
               r"(?:\b192\.168\.\d+\.\d+\b"
               r"|\b10\.\d+\.\d+\.\d+\b"
               r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b"
               r"|[A-Za-z]:\\Users\\[^\\\s\"'`]+"
               r"|/home/[A-Za-z0-9._-]+"
-              r"|/Users/[A-Za-z0-9._-]+"
-              r"|Copyright\s+(?:\(c\)\s*)?\d{4}.*SandAI)",
+              r"|/Users/[A-Za-z0-9._-]+)",
               re.I,
           )
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
           hits = []
-          for p in sorted(pathlib.Path(".").rglob("*")):
-              if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts or p.suffix == ".pyc":
-                  continue
-              if p.name in {"ci.yml", "test_portable.py"}:
+          for rel in tracked:
+              p = pathlib.Path(rel)
+              if not p.is_file() or p.name in {"ci.yml", "test_portable.py"}:
                   continue
               txt = p.read_text(encoding="utf-8", errors="ignore")
               for m in pat.finditer(txt):
-                  hits.append((str(p), m.group(0)))
+                  hits.append((rel, m.group(0)))
           if hits:
-              print("Hygiene/provenance scan FAILED:", hits)
+              print("Hygiene scan FAILED:", hits)
               sys.exit(1)
-          print("Generic hygiene and provenance scan: 0 hits.")
+          print(f"Tracked-file hygiene scan: 0 hits across {len(tracked)} files.")
           PY

@@ -2,15 +2,15 @@
 
 [English](README.md) · 简体中文
 
-[![CI](https://img.shields.io/badge/CI-portable%20checks-235789)](.github/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Original code](https://img.shields.io/badge/Original%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
+[![CI](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/jubilant-train/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
-在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻、四机 0 换出页、0 字节显存泄漏**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p（`720 × 1280`）与 540p（`512 × 896`）15 秒多镜头长片**稳定生成。
+在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻、四机 0 新增换出页、0 字节显存泄漏**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p（`720 × 1280`）与 540p（`512 × 896`）15 秒多镜头长片**稳定生成。
 
-> **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库的原创净室代码。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何上游源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+> **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 
 ## v1.0 核心实测成绩（4× GB10 · 15 秒 @ 12.5 fps · 16 步）
 
-下表全部 15 秒实测均在**同一四进程常驻世界内一次完成 Stage A + B + C**（同五镜多模态提示词、6 张参考图、种子 121、189 原生帧、Wan2.2 VAE FP32，四机全程 `0` 新增换出页）：
+首行为原三进程分阶段 v0 基线；其余三行均在**同一四进程常驻世界内一次完成 Stage A + B + C**（同五镜多模态提示词、6 张参考图、种子 121、189 原生帧、Wan2.2 VAE FP32，四机全程 `0` 新增换出页）：
 
 | 配置 | 有效 Token | 跳步索引 | 加载 | Stage A (Qwen) | Stage B (DiT) | Stage C (VAE) | **总墙钟** | 单机常驻 DiT | 最紧峰值 / 最低余量 | 新增换出 |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -21,7 +21,7 @@
 
 ### v1.0 六大核心技术支柱
 
-1. **四机比特无损稠密权重分摊（`FlatShards`，`--shard-dense`）**：将 `24.31 GiB` 复制稠密权重（横跨 `pre`、0–39 层、`post` 共 `964` 张量）按字节均匀切分到 4 机，推理时按层经 200 GbE CX7 环路同步 `all_gather_into_tensor`（每步仅 `998 ms` = 720p 完整步 **`0.63%`**，线速 `23.39 GB/s` = `97.5%`）。单机常驻 DiT 由 **`85.34 → 69.24 GiB`（`-16.10 GiB/机`）**，同时**完整保留首尾 4 层（0/1/38/39）与 36 层 `split_linear` 的原始 BF16 精度**（逐字节与前向校验 `max_abs = 0.0`）。
+1. **四机比特无损稠密权重分摊（`FlatShards`，`--shard-dense`）**：将 `24.31 GiB` 复制稠密权重（横跨 `pre`、0–39 层、`post` 共 `964` 张量）按字节均匀切分到 4 机，推理时按层经 200 GbE CX7 环路同步 `all_gather_into_tensor`（每步仅 `998 ms` = 720p 完整步 **`0.63%`**；单卡聚合 `19.57 GB / 992.35 ms` = **`19.73 GB/s`**，约名义 200 Gb/s 的 `78.9%`）。单机常驻 DiT 由 **`85.34 → 69.24 GiB`（`-16.10 GiB/机`）**，同时**完整保留首尾 4 层（0/1/38/39）与 36 层 `split_linear` 的原始 BF16 精度**（逐字节与前向校验 `max_abs = 0.0`）。
 2. **数学等价融合 Triton W4A16 MoE（`p0_route_fused.py`）**：单次 NVFP4 专家解包 + 融合 `gate_up + SwiGLU7` + 直写 `down` 投影（`199,512` token 单层路由加速 **`2.02×`**，相对非融合 W4A16 输出余弦 **`0.999999998`**；540p 整步 MoE 加速 **`1.73×`**：`35.89 → 20.69 s/步`）。
 3. **同进程双层流式 BF16 Qwen3.5-27B TP-4（`streaming_qwen_tp4.py`）**：在 DiT 全程常驻的情况下，以无 mmap `preadv` + `POSIX_FADV_DONTNEED` 每次仅流式加载 2 层 Qwen 权重，配合纯编码器 Wan2.2 VAE（`0.41 GiB`），Stage A 从 `121.34 → 30.26–30.95 s`（**`4.0×`**，逐比特一致 `max_abs = 0.0`）。
 4. **多模态保护无分支 SM121 块稀疏 Triton 注意力（`sparse_attn_sm121.py`）**：`30%` 块稀疏 KV 选取，同时对音/文查询行（100% 稠密 BF16）、首帧锚点、`[t-1, t+1]` 时序局部窗、参考图配额与 MAGI-2 原生每头可学习 attention sink（`sigmoid(lse - sinks)`）做精确硬保护。
@@ -60,22 +60,26 @@ flowchart TB
 | 场景（4× GB10，每机 128 GB UMA） | 有效 Token | 状态 | 实测整机峰值 / 最低余量 | 说明 |
 |---|---:|---|---|---|
 | **540p 2 秒 / 5 秒 @ 25 fps** | 27.8k / 70.5k | 已实测 | `~88–93 GiB` / `28+ GiB` | 高速迭代与配对标定门禁（`~4.5–7.1 min`） |
-| **540p 15 秒 @ 12.5 fps** | 112,725 | 已实测 | **`92.81 GiB` / `28.82 GiB`** | **`15 分 07 秒`** 全流程，`0` 换页 |
-| **原生 720p 15 秒 @ 12.5 fps** | **199,509** | **已实测** | **`99.92 GiB` / `21.70 GiB`** | **`34 分 15 秒`** 全流程，`0` 换页，`0 B` 泄漏 |
+| **540p 15 秒 @ 12.5 fps** | 112,725 | 已实测 | **`92.81 GiB` / `28.82 GiB`** | **`15 分 07 秒`** 全流程，`0` 新增换出页 |
+| **原生 720p 15 秒 @ 12.5 fps** | **199,509** | **已实测** | **`99.92 GiB` / `21.70 GiB`** | **`34 分 15 秒`** 全流程，`0` 新增换出页，`0 B` 泄漏 |
 | 原生 720p 15 秒 @ 25 fps / 1080p | ~372k–450k | 未实测 | — | 需叠加注意力低精度核与步数调度（见[路线图](docs/ROADMAP.md)） |
 
 ## 快速开始
 
 需四台 Linux `aarch64` GB10 主机，安装 CUDA 13.0、PyTorch 2.13.0、Triton 3.7.1、Comfy Kitchen 0.2.31、Transformers 5.17.0、NCCL 2.31.2（CX7 RoCEv2 双口环路）与 FFmpeg（支持 H.264/AAC）。
 
-### 1. 配置各节点并另行取得外部权重与上游源码
+### 1. 克隆仓库、配置各节点并另行取得外部权重与上游源码
 
 ```bash
+git clone https://github.com/Lemniscate-Commons/jubilant-train.git
+cd jubilant-train
 cp configs/cluster.example.env configs/cluster.env
 # 按物理 CX7 环路顺序（rank 0..3）在每台主机编辑 configs/cluster.env
 source scripts/env.sh
 bash scripts/setup_upstream.sh --instructions
 ```
+
+运行前请另行对照官方 Hugging Face 摘要校验第 41 号分片（不在 40 分片摘要子集内）与 `ear_vae_44k.pyt`（上游 `ear_vae.py` 以 `weights_only=False` 加载）。此外完整 TP-4 分发会调用 `qwen_pack.py`，需安装含 `transformers` 的 `[runtime]` 依赖组（仅 `[quant]` 不足）。
 
 ### 2. 安装环境并运行便携自检
 
@@ -113,7 +117,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET
 bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png --dry-run
 
-# 四机原生 720p 15 秒实跑（每机常驻 69.24 GiB，0 换页）：
+# 四机原生 720p 15 秒实跑（每机常驻 69.24 GiB，0 新增换出页）：
 bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png
 
@@ -122,7 +126,7 @@ bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --s
     --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 
-原三进程分阶段参考脚本仍保留在 `scripts/run_benchmark_540p.sh`。
+原三进程分阶段参考脚本仍保留在 `scripts/run_benchmark_540p.sh --run-id demo540`。
 
 ## 文档导航
 

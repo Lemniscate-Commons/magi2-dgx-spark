@@ -371,41 +371,66 @@ def layer(self, x, rope, ctx):
     return x
 
 
-def chunked_pre_adapter(self, x, text, modality, chunk=2048):
+def _project_rows_in_chunks(dest, indices, src, proj, chunk_size):
+    total = indices.numel()
+    for offset in range(0, total, chunk_size):
+        batch_idx = indices[offset : offset + chunk_size]
+        if src is None:
+            continue
+        dest[batch_idx] = proj(src[offset : offset + batch_idx.numel()].float()).to(dest.dtype)
+
+
+def chunked_pre_adapter(adapter, latents, text_embeds, mod_ids, chunk=2048):
     from inference.model.magi2 import AUDIO, TEXT, VIDEO
 
-    out = torch.zeros(x.shape[0], self.width, dtype=torch.bfloat16, device=x.device)
-    t_rows = (modality == TEXT).nonzero(as_tuple=False).flatten()
-    if len(t_rows) != len(text):
+    embedded = latents.new_zeros((latents.size(0), adapter.width), dtype=torch.bfloat16)
+    text_idx = torch.nonzero(mod_ids.eq(TEXT), as_tuple=False).reshape(-1)
+    if text_idx.numel() != text_embeds.size(0):
         raise ValueError("text length mismatch")
-    if len(t_rows):
-        for i in range(0, len(t_rows), chunk):
-            r = t_rows[i : i + chunk]
-            out[r] = self.text_embedder(text[i : i + len(r)].float()).to(out.dtype)
-    for m, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
-        rows = (modality == m).nonzero(as_tuple=False).flatten()
-        for i in range(0, len(rows), chunk):
-            r = rows[i : i + chunk]
-            out[r] = linear(x[r, : linear.in_features].float()).to(out.dtype)
-    return out
+    if text_idx.numel():
+        _project_rows_in_chunks(embedded, text_idx, text_embeds, adapter.text_embedder, chunk)
+    for mod_code, layer in ((AUDIO, adapter.audio_embedder), (VIDEO, adapter.video_embedder)):
+        idx = torch.nonzero(mod_ids.eq(mod_code), as_tuple=False).reshape(-1)
+        width = layer.in_features
+        for offset in range(0, idx.numel(), chunk):
+            batch_idx = idx[offset : offset + chunk]
+            embedded[batch_idx] = layer(latents.index_select(0, batch_idx)[:, :width].float()).to(
+                embedded.dtype
+            )
+    return embedded
 
 
-def chunked_post_adapter(self, x, modality, chunk=2048):
+def chunked_post_adapter(adapter, hidden, mod_ids, chunk=2048):
     from inference.model.magi2 import AUDIO, VIDEO, rms_norm
 
-    out = torch.zeros(x.shape[0], self.out_dim, dtype=torch.float32, device=x.device)
-    for m, linear in (
-        (VIDEO, self.final_linear_video),
-        (AUDIO, self.final_linear_audio),
-    ):
-        rows = (modality == m).nonzero(as_tuple=False).flatten()
-        w = linear.weight.float()
-        for i in range(0, len(rows), chunk):
-            r = rows[i : i + chunk]
-            normed = rms_norm(x[r], None, [], 1e-6, torch.float32)
-            out[r, : linear.out_features] = F.linear(normed, w)
-            del normed
-    return out
+    projected = hidden.new_zeros((hidden.size(0), adapter.out_dim), dtype=torch.float32)
+    heads = ((VIDEO, adapter.final_linear_video), (AUDIO, adapter.final_linear_audio))
+    for mod_code, head in heads:
+        idx = torch.nonzero(mod_ids.eq(mod_code), as_tuple=False).reshape(-1)
+        weight_fp32 = head.weight.float()
+        cols = head.out_features
+        for offset in range(0, idx.numel(), chunk):
+            batch_idx = idx[offset : offset + chunk]
+            unit = rms_norm(hidden.index_select(0, batch_idx), None, [], 1e-6, torch.float32)
+            projected[batch_idx, :cols] = F.linear(unit, weight_fp32)
+            del unit
+    return projected
+
+
+def _slice_rank_shard(parallel_mod, text_id, x, text, coords, modality, time_features):
+    lo, hi = parallel_mod.row_range(x.size(0))
+    row_slice = slice(lo, hi)
+    text_offset = int(torch.count_nonzero(modality[:lo].eq(text_id)).item())
+    text_count = int(torch.count_nonzero(modality[row_slice].eq(text_id)).item())
+    local_text = text[text_offset : text_offset + text_count]
+    return (
+        lo,
+        x[row_slice],
+        local_text,
+        coords[row_slice],
+        modality[row_slice],
+        time_features[row_slice],
+    )
 
 
 def transformer_forward(self, x, text, coords, modality, time_features, valid):
@@ -413,11 +438,8 @@ def transformer_forward(self, x, text, coords, modality, time_features, valid):
     from inference.infra import parallel
     from inference.model.magi2 import TEXT, ForwardContext
 
-    start, end = parallel.row_range(x.shape[0])
-    is_text = modality == TEXT
-    text = text[int(is_text[:start].sum()) : int(is_text[:end].sum())]
-    x, coords, modality, time_features = (
-        t[start:end] for t in (x, coords, modality, time_features)
+    start, x, text, coords, modality, time_features = _slice_rank_shard(
+        parallel, TEXT, x, text, coords, modality, time_features
     )
     book = getattr(self, "_shard_book", None)
     if book is not None:
@@ -591,19 +613,20 @@ def attention(self, x, rope, ctx):
         packed = pack(self, self.linear_qkv(z, ctx.sizes), ctx, rope)
         del z
     else:
-        q, k, v = self.linear_qkv(z, ctx.sizes).split(
-            [self.q_size, self.kv_size, self.kv_size], 1
-        )
-        q = m.apply_rope(
-            self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope
-        )
-        k = m.apply_rope(
-            self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope
-        )
-        v = v.reshape(rows, G, D)[ctx.inv_perm]
+        qkv_proj = self.linear_qkv(z, ctx.sizes)
+        q_raw, k_raw, v_raw = torch.split(qkv_proj, (self.q_size, self.kv_size, self.kv_size), dim=-1)
+        del qkv_proj
+        q_normed = self.q_norm(q_raw.view(rows, H, D), ctx.sizes).index_select(0, ctx.inv_perm)
+        k_normed = self.k_norm(k_raw.view(rows, G, D), ctx.sizes).index_select(0, ctx.inv_perm)
+        q = m.apply_rope(q_normed, rope)
+        k = m.apply_rope(k_normed, rope)
+        v = v_raw.view(rows, G, D).index_select(0, ctx.inv_perm)
+        del q_raw, k_raw, v_raw, q_normed, k_normed, z
         h, g = H // 4, G // 4
-        packed = torch.cat([u.reshape(rows, 4, -1, D) for u in (q, k, v)], 2)
-        del q, k, v, z
+        packed = torch.cat(
+            (q.view(rows, 4, h, D), k.view(rows, 4, g, D), v.view(rows, 4, g, D)), dim=2
+        )
+        del q, k, v
     all_heads = parallel.seq_to_head(packed.flatten(1, 2))
     del packed
     q, k, v = all_heads[: ctx.valid].split([h, g, g], 1)

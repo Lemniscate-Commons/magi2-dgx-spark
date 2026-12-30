@@ -334,7 +334,8 @@ def build(
         torch.device("meta"),
     ):
         model = mag.Magi2Transformer(load_config(str(config)).arch_config)
-    idx = json.loads((LAB / "evidence/dit.index.json").read_text())["weight_map"]
+    index = SOURCE / "base" if Path(config) == CONFIG else Path(config).parent
+    idx = json.loads((index / "model.safetensors.index.json").read_text())["weight_map"]
     if len(idx) != 856 or set(idx) != set(model.state_dict()):
         raise ValueError(set(idx) ^ set(model.state_dict()))
 

@@ -38,6 +38,9 @@ runs/
 evidence/
 ref/
 timings*.json
+uma-rank*.json
+stage_a.json
+stage_c.json
 cx7-rank*.json
 layer02_v2_*.json
 parity*.json
