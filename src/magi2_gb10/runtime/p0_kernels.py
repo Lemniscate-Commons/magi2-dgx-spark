@@ -1,9 +1,22 @@
-"""CUDA inference-only kernels for four-stream MAGI. No model state changes."""
+"""MAGI-2 on four SM121 nodes.
+
+Fused BF16 mHC projection approximates the original FP32 reduction. Attention
+uses exact dense operations for audio/text rows and configured dense steps.
+Sparse video and reference rows can still affect audio in later layers.
+The optional MagCache policy must be calibrated on an uncached run.
+"""
+
+from __future__ import annotations
 
 import os
+from typing import Optional
+
+from magi2_gb10.runtime import sparse_attn_sm121 as sparse
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
+from magi2_gb10.runtime.sparse_attn_sm121 import SparsePlan
 
 
 @triton.jit
@@ -40,7 +53,8 @@ def _sink(H, R, P):
     b = tl.arange(0, 8)
     tl.store(
         P + t[:, None] * 8 + b[None, :],
-        tl.sigmoid(tl.load(H + t[:, None] * 24 + b[None, :])) * tl.where(b[None, :] >= 4, 2.0, 1.0),
+        tl.sigmoid(tl.load(H + t[:, None] * 24 + b[None, :]))
+        * tl.where(b[None, :] >= 4, 2.0, 1.0),
     )
 
 
@@ -63,7 +77,9 @@ def _mix(S, P, R, X, D: tl.constexpr, POST: tl.constexpr, B: tl.constexpr):
                 + c * tl.load(ptr + 2).to(tl.float32)
                 + d * tl.load(ptr + 3).to(tl.float32)
             )
-            tl.store(base + k * D, val + out * tl.load(P + t * 8 + 4 + k).to(tl.float32))
+            tl.store(
+                base + k * D, val + out * tl.load(P + t * 8 + 4 + k).to(tl.float32)
+            )
     else:
         p = P + t * 8
         val = (
@@ -76,12 +92,167 @@ def _mix(S, P, R, X, D: tl.constexpr, POST: tl.constexpr, B: tl.constexpr):
 
 
 @triton.jit
-def _norm(S, Y, D: tl.constexpr, B: tl.constexpr):
-    t = tl.program_id(0).to(tl.int64)
-    j = tl.arange(0, B)
-    x = tl.load(S + t * D + j, j < D, 0.0).to(tl.float32)
-    z = tl.rsqrt(tl.sum(x * x, axis=0) / D + 1.0e-6)
-    tl.store(Y + t * D + j, x * z, j < D)
+def _mhc_fused_boundary_kernel(
+    S,
+    P,
+    R,
+    OUT,
+    W,
+    BIAS,
+    H_OUT,
+    T,
+    D: tl.constexpr,
+    DO_POST: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Single-pass post_mix + inv_rms + two-part BF16 TC projection for next mHC."""
+    pid = tl.program_id(0)
+    offs_m = pid * BM + tl.arange(0, BM)
+    mask_m = offs_m < T
+    offs_n = tl.arange(0, 32)
+    mask_n = offs_n < 24
+
+    if DO_POST:
+        p0v = tl.load(P + offs_m * 8 + 4, mask=mask_m, other=0.0).to(tl.float32)
+        p1v = tl.load(P + offs_m * 8 + 5, mask=mask_m, other=0.0).to(tl.float32)
+        p2v = tl.load(P + offs_m * 8 + 6, mask=mask_m, other=0.0).to(tl.float32)
+        p3v = tl.load(P + offs_m * 8 + 7, mask=mask_m, other=0.0).to(tl.float32)
+
+        r00 = tl.load(R + offs_m * 16 + 0, mask=mask_m, other=0.0).to(tl.float32)
+        r01 = tl.load(R + offs_m * 16 + 1, mask=mask_m, other=0.0).to(tl.float32)
+        r02 = tl.load(R + offs_m * 16 + 2, mask=mask_m, other=0.0).to(tl.float32)
+        r03 = tl.load(R + offs_m * 16 + 3, mask=mask_m, other=0.0).to(tl.float32)
+
+        r10 = tl.load(R + offs_m * 16 + 4, mask=mask_m, other=0.0).to(tl.float32)
+        r11 = tl.load(R + offs_m * 16 + 5, mask=mask_m, other=0.0).to(tl.float32)
+        r12 = tl.load(R + offs_m * 16 + 6, mask=mask_m, other=0.0).to(tl.float32)
+        r13 = tl.load(R + offs_m * 16 + 7, mask=mask_m, other=0.0).to(tl.float32)
+
+        r20 = tl.load(R + offs_m * 16 + 8, mask=mask_m, other=0.0).to(tl.float32)
+        r21 = tl.load(R + offs_m * 16 + 9, mask=mask_m, other=0.0).to(tl.float32)
+        r22 = tl.load(R + offs_m * 16 + 10, mask=mask_m, other=0.0).to(tl.float32)
+        r23 = tl.load(R + offs_m * 16 + 11, mask=mask_m, other=0.0).to(tl.float32)
+
+        r30 = tl.load(R + offs_m * 16 + 12, mask=mask_m, other=0.0).to(tl.float32)
+        r31 = tl.load(R + offs_m * 16 + 13, mask=mask_m, other=0.0).to(tl.float32)
+        r32 = tl.load(R + offs_m * 16 + 14, mask=mask_m, other=0.0).to(tl.float32)
+        r33 = tl.load(R + offs_m * 16 + 15, mask=mask_m, other=0.0).to(tl.float32)
+
+    acc_h = tl.zeros([BM, 32], dtype=tl.float32)
+    sum_sq = tl.zeros([BM], dtype=tl.float32)
+
+    offs_k0 = tl.arange(0, BK)
+    stride_s_row = 4 * D
+    w_n_off = offs_n[:, None].to(tl.int64) * (4 * D)
+
+    for c0 in range(0, D, BK):
+        offs_c = c0 + offs_k0
+        s_row_base = offs_m[:, None].to(tl.int64) * stride_s_row + offs_c[None, :]
+        a = tl.load(S + s_row_base + 0 * D, mask=mask_m[:, None], other=0.0).to(
+            tl.float32
+        )
+        b = tl.load(S + s_row_base + 1 * D, mask=mask_m[:, None], other=0.0).to(
+            tl.float32
+        )
+        c = tl.load(S + s_row_base + 2 * D, mask=mask_m[:, None], other=0.0).to(
+            tl.float32
+        )
+        d = tl.load(S + s_row_base + 3 * D, mask=mask_m[:, None], other=0.0).to(
+            tl.float32
+        )
+
+        if DO_POST:
+            ov = tl.load(
+                OUT + offs_m[:, None].to(tl.int64) * D + offs_c[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            y0 = (
+                a * r00[:, None]
+                + b * r01[:, None]
+                + c * r02[:, None]
+                + d * r03[:, None]
+                + ov * p0v[:, None]
+            ).to(tl.bfloat16)
+            y1 = (
+                a * r10[:, None]
+                + b * r11[:, None]
+                + c * r12[:, None]
+                + d * r13[:, None]
+                + ov * p1v[:, None]
+            ).to(tl.bfloat16)
+            y2 = (
+                a * r20[:, None]
+                + b * r21[:, None]
+                + c * r22[:, None]
+                + d * r23[:, None]
+                + ov * p2v[:, None]
+            ).to(tl.bfloat16)
+            y3 = (
+                a * r30[:, None]
+                + b * r31[:, None]
+                + c * r32[:, None]
+                + d * r33[:, None]
+                + ov * p3v[:, None]
+            ).to(tl.bfloat16)
+            tl.store(S + s_row_base + 0 * D, y0, mask=mask_m[:, None])
+            tl.store(S + s_row_base + 1 * D, y1, mask=mask_m[:, None])
+            tl.store(S + s_row_base + 2 * D, y2, mask=mask_m[:, None])
+            tl.store(S + s_row_base + 3 * D, y3, mask=mask_m[:, None])
+            f0, f1, f2, f3 = (
+                y0.to(tl.float32),
+                y1.to(tl.float32),
+                y2.to(tl.float32),
+                y3.to(tl.float32),
+            )
+        else:
+            y0, y1, y2, y3 = (
+                a.to(tl.bfloat16),
+                b.to(tl.bfloat16),
+                c.to(tl.bfloat16),
+                d.to(tl.bfloat16),
+            )
+            f0, f1, f2, f3 = a, b, c, d
+
+        sum_sq += tl.sum(f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3, axis=1)
+
+        wf0 = tl.load(
+            W + w_n_off + (0 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
+        )
+        wh0 = wf0.to(tl.bfloat16)
+        acc_h = tl.dot(y0, tl.trans(wh0), acc_h)
+        acc_h = tl.dot(y0, tl.trans((wf0 - wh0.to(tl.float32)).to(tl.bfloat16)), acc_h)
+
+        wf1 = tl.load(
+            W + w_n_off + (1 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
+        )
+        wh1 = wf1.to(tl.bfloat16)
+        acc_h = tl.dot(y1, tl.trans(wh1), acc_h)
+        acc_h = tl.dot(y1, tl.trans((wf1 - wh1.to(tl.float32)).to(tl.bfloat16)), acc_h)
+
+        wf2 = tl.load(
+            W + w_n_off + (2 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
+        )
+        wh2 = wf2.to(tl.bfloat16)
+        acc_h = tl.dot(y2, tl.trans(wh2), acc_h)
+        acc_h = tl.dot(y2, tl.trans((wf2 - wh2.to(tl.float32)).to(tl.bfloat16)), acc_h)
+
+        wf3 = tl.load(
+            W + w_n_off + (3 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
+        )
+        wh3 = wf3.to(tl.bfloat16)
+        acc_h = tl.dot(y3, tl.trans(wh3), acc_h)
+        acc_h = tl.dot(y3, tl.trans((wf3 - wh3.to(tl.float32)).to(tl.bfloat16)), acc_h)
+
+    inv_rms = tl.rsqrt(sum_sq * (1.0 / (4.0 * D)) + 1.0e-6)
+    bias = tl.load(BIAS + offs_n, mask=mask_n, other=0.0)
+    h_val = acc_h * inv_rms[:, None] + bias[None, :]
+    tl.store(
+        H_OUT + offs_m[:, None].to(tl.int64) * 24 + offs_n[None, :],
+        h_val,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
 
 
 def slices(sizes, chunk=2048):
@@ -95,15 +266,72 @@ def slices(sizes, chunk=2048):
         start += n
 
 
-def pre(self, s, ctx):
+def _run_mhc_proj(s, hc, ctx, do_post=False, p_prev=None, r_prev=None, out_prev=None):
     t, n, d = s.shape
-    assert n == 4 and d % 512 == 0 and s.is_contiguous()
+    if not (
+        n == 4
+        and d % 512 == 0
+        and t > 0
+        and s.is_contiguous()
+        and s.dtype == torch.bfloat16
+        and sum(ctx.sizes) == t
+        and hc.proj.num_modality in (1, len(ctx.sizes))
+        and hc.bias.numel() == 24
+        and hc.bias.is_contiguous()
+    ):
+        raise ValueError("Unsupported mHC layout for 512-wide mix")
     h = torch.empty(((t + 3) // 4 * 4, 24), device=s.device, dtype=torch.float32)
-    for sl, sz in slices(ctx.sizes, 4096):
-        z = torch.empty((len(s[sl]), n * d), dtype=torch.float32, device=s.device)
-        _norm[(len(z),)](s[sl], z, n * d, triton.next_power_of_2(n * d), num_warps=16)
-        h[sl] = self.proj(z, sz) + self.bias
-        del z
+    # Zero padding rows [t : len(h)] so _sink doesn't read garbage
+    if len(h) > t:
+        h[t:].zero_()
+    num_mod = hc.proj.num_modality
+    w = hc.proj.weight.view(num_mod, 24, 4 * d)
+    b = hc.bias
+    p_arg = p_prev if do_post else s  # unused when DO_POST=False
+    r_arg = r_prev if do_post else s
+    o_arg = out_prev if do_post else s
+    if num_mod == 1:
+        grid = ((t + 31) // 32,)
+        _mhc_fused_boundary_kernel[grid](
+            s,
+            p_arg,
+            r_arg,
+            o_arg,
+            w[0],
+            b,
+            h,
+            t,
+            d,
+            do_post,
+            32,
+            64,
+            num_warps=4,
+            num_stages=2,
+        )
+    else:
+        start = 0
+        for m, cnt in enumerate(ctx.sizes):
+            if cnt == 0:
+                continue
+            sl = slice(start, start + cnt)
+            grid = ((cnt + 31) // 32,)
+            _mhc_fused_boundary_kernel[grid](
+                s[sl],
+                p_prev[sl] if do_post else s,
+                r_prev[sl] if do_post else s,
+                out_prev[sl] if do_post else s,
+                w[m],
+                b,
+                h[sl],
+                cnt,
+                d,
+                do_post,
+                32,
+                64,
+                num_warps=4,
+                num_stages=2,
+            )
+            start += cnt
     r = s.new_empty(len(h), 4, 4)
     p = s.new_empty(len(h), 8)
     _sink[(len(h) // 4,)](h, r, p, num_warps=1)
@@ -112,19 +340,212 @@ def pre(self, s, ctx):
     return p, r, y
 
 
+def pre(self, s, ctx):
+    return _run_mhc_proj(s, self, ctx, do_post=False)
+
+
+def post_and_pre(s, p_prev, r_prev, out_prev, next_hc, ctx):
+    assert out_prev.is_contiguous()
+    return _run_mhc_proj(
+        s, next_hc, ctx, do_post=True, p_prev=p_prev, r_prev=r_prev, out_prev=out_prev
+    )
+
+
+def post_mix(s, p, r, out):
+    assert out.is_contiguous()
+    _mix[(len(s), s.size(2) // 512)](s, p, r, out, s.size(2), True, 512)
+
+
 def layer(self, x, rope, ctx):
+    """Standalone layer forward (used if called directly outside transformer_forward)."""
     s = x.view(len(x), 4, -1)
-    for hc, fn, args in (
-        (self.mhc_attn, self.attention, (rope, ctx)),
-        (self.mhc_mlp, self.mlp, (ctx,)),
-    ):
-        p, r, inp = pre(hc, s, ctx)
-        out = fn(inp, *args)
-        del inp
-        assert out.is_contiguous()
-        _mix[(len(s), s.size(2) // 512)](s, p, r, out, s.size(2), True, 512)
-        del out, p, r
+    p, r, inp = pre(self.mhc_attn, s, ctx)
+    out = self.attention(inp, rope, ctx)
+    del inp
+    p, r, inp = post_and_pre(s, p, r, out, self.mhc_mlp, ctx)
+    del out
+    out = self.mlp(inp, ctx)
+    del inp
+    post_mix(s, p, r, out)
+    del out, p, r
     return x
+
+
+def chunked_pre_adapter(self, x, text, modality, chunk=2048):
+    from inference.model.magi2 import AUDIO, TEXT, VIDEO
+
+    out = torch.zeros(x.shape[0], self.width, dtype=torch.bfloat16, device=x.device)
+    t_rows = (modality == TEXT).nonzero(as_tuple=False).flatten()
+    if len(t_rows) != len(text):
+        raise ValueError("text length mismatch")
+    if len(t_rows):
+        for i in range(0, len(t_rows), chunk):
+            r = t_rows[i : i + chunk]
+            out[r] = self.text_embedder(text[i : i + len(r)].float()).to(out.dtype)
+    for m, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
+        rows = (modality == m).nonzero(as_tuple=False).flatten()
+        for i in range(0, len(rows), chunk):
+            r = rows[i : i + chunk]
+            out[r] = linear(x[r, : linear.in_features].float()).to(out.dtype)
+    return out
+
+
+def chunked_post_adapter(self, x, modality, chunk=2048):
+    from inference.model.magi2 import AUDIO, VIDEO, rms_norm
+
+    out = torch.zeros(x.shape[0], self.out_dim, dtype=torch.float32, device=x.device)
+    for m, linear in (
+        (VIDEO, self.final_linear_video),
+        (AUDIO, self.final_linear_audio),
+    ):
+        rows = (modality == m).nonzero(as_tuple=False).flatten()
+        w = linear.weight.float()
+        for i in range(0, len(rows), chunk):
+            r = rows[i : i + chunk]
+            normed = rms_norm(x[r], None, [], 1e-6, torch.float32)
+            out[r, : linear.out_features] = F.linear(normed, w)
+            del normed
+    return out
+
+
+def transformer_forward(self, x, text, coords, modality, time_features, valid):
+    """Full 40-layer forward with chunked adapters, cross-layer fused mHC, sparse attn, and MagCache."""
+    from inference.infra import parallel
+    from inference.model.magi2 import TEXT, ForwardContext
+
+    start, end = parallel.row_range(x.shape[0])
+    is_text = modality == TEXT
+    text = text[int(is_text[:start].sum()) : int(is_text[:end].sum())]
+    x, coords, modality, time_features = (
+        t[start:end] for t in (x, coords, modality, time_features)
+    )
+    book = getattr(self, "_shard_book", None)
+    if book is not None:
+        book.enter("pre")
+    rope = self.pre_adapter.rope(coords)
+    # Stable modality order is an invariant of ForwardContext. Reorder the
+    # narrow inputs and outputs instead of cloning width 24576 twice.
+    ctx = ForwardContext(modality, valid)
+    ctx.sparse_plan = getattr(self, "_sparse_plan", None)
+    ctx.consume_scratch = not torch.is_grad_enabled()
+    sorted_modality = modality[ctx.perm]
+    hidden = chunked_pre_adapter(self.pre_adapter, x[ctx.perm], text, sorted_modality)
+    hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)
+
+    magcache = getattr(self, "_magcache", None)
+    layers = self.block.layers
+    n_layers = len(layers)
+    if n_layers != 40:
+        raise ValueError("Expected MAGI-2 40-layer DiT")
+    s = hidden.view(len(hidden), 4, -1)
+
+    # Run layer 0 (dense MLP, current attention policy).
+    h0_snap = (
+        hidden.clone() if (magcache is not None and magcache.cfg.enabled) else None
+    )
+    if book is not None:
+        book.enter(0)
+    p, r, inp = pre(layers[0].mhc_attn, s, ctx)
+    out = layers[0].attention(inp, rope, ctx)
+    del inp
+    p, r, inp = post_and_pre(s, p, r, out, layers[0].mhc_mlp, ctx)
+    del out
+    out = layers[0].mlp(inp, ctx)
+    del inp
+
+    if magcache is not None and magcache.cfg.enabled:
+        # Finish Layer 0 cleanly so we can compute exact post-Layer-0 probe
+        post_mix(s, p, r, out)
+        del out, p, r
+        probe = h0_snap.neg_().add_(hidden)
+        del h0_snap
+        magcache.start = start
+        skip, _rel, gv, ga = magcache.should_skip(probe, ctx.sizes)
+        if skip:
+            del probe
+            magcache.apply_cached(hidden, ctx.sizes, gv, ga)
+            # Run the last layer with its dense MLP and current attention plan
+            if book is not None:
+                book.enter(39)
+            last = layers[-1]
+            p, r, inp = pre(last.mhc_attn, s, ctx)
+            out = last.attention(inp, rope, ctx)
+            del inp
+            p, r, inp = post_and_pre(s, p, r, out, last.mhc_mlp, ctx)
+            del out
+            out = last.mlp(inp, ctx)
+            del inp
+            post_mix(s, p, r, out)
+            del out, p, r
+        else:
+            magcache.release_for_refresh(probe, ctx.sizes)
+            # Snapshot() owns separate storage. The BF16 probe can become
+            # the exact body reference immediately.
+            h1_snap = probe.copy_(hidden) if magcache.need_residual() else None
+            del probe
+            if len(hidden) > 40000:
+                torch.cuda.empty_cache()
+            if book is not None:
+                book.enter(1)
+            p, r, inp = pre(layers[1].mhc_attn, s, ctx)
+            for i in range(1, n_layers - 1):
+                ly = layers[i]
+                out = ly.attention(inp, rope, ctx)
+                del inp
+                p, r, inp = post_and_pre(s, p, r, out, ly.mhc_mlp, ctx)
+                del out
+                out = ly.mlp(inp, ctx)
+                del inp
+                if i + 1 < n_layers - 1:
+                    # The next layer's mHC is fused into the preceding boundary.
+                    if book is not None:
+                        book.enter(i + 1)
+                    p, r, inp = post_and_pre(s, p, r, out, layers[i + 1].mhc_attn, ctx)
+                    del out
+                else:
+                    post_mix(s, p, r, out)
+                    del out, p, r
+            # Update MagCache with Layers [1..38] residual delta
+            body = h1_snap.neg_().add_(hidden) if h1_snap is not None else None
+            magcache.update_cache(body, ctx.sizes)
+            del body
+            del h1_snap
+            # Run the last layer
+            if book is not None:
+                book.enter(39)
+            last = layers[-1]
+            p, r, inp = pre(last.mhc_attn, s, ctx)
+            out = last.attention(inp, rope, ctx)
+            del inp
+            p, r, inp = post_and_pre(s, p, r, out, last.mhc_mlp, ctx)
+            del out
+            out = last.mlp(inp, ctx)
+            del inp
+            post_mix(s, p, r, out)
+            del out, p, r
+    else:
+        # Continuous fused boundary loop across all 40 layers.
+        for i in range(1, n_layers):
+            if book is not None:
+                book.enter(i)
+            ly = layers[i]
+            p, r, inp = post_and_pre(s, p, r, out, ly.mhc_attn, ctx)
+            del out
+            out = ly.attention(inp, rope, ctx)
+            del inp
+            p, r, inp = post_and_pre(s, p, r, out, ly.mhc_mlp, ctx)
+            del out
+            out = ly.mlp(inp, ctx)
+            del inp
+        post_mix(s, p, r, out)
+        del out, p, r
+
+    if book is not None:
+        book.enter("post")
+    restored = chunked_post_adapter(self.post_adapter, hidden, sorted_modality)[
+        ctx.inv_perm
+    ]
+    return parallel.gather_rows(restored)
 
 
 def dense(self, x, ctx):
@@ -136,24 +557,17 @@ def dense(self, x, ctx):
 
 
 def moe(self, x, ctx):
-    z = torch.empty_like(x)
+    z = x if getattr(ctx, "consume_scratch", False) else torch.empty_like(x)
     for sl, sz in slices(ctx.sizes):
         z[sl] = self.pre_norm(x[sl], sz)
     routed = self.merge_linear(self.moe_mlp(self.split_linear(z)))
     for sl, sz in slices(ctx.sizes):
         shared = self.shared_down_proj(sw(self.shared_gate_up_proj(z[sl])))
-        specific = self.modality_down_proj(sw(self.modality_gate_up_proj(z[sl], sz)), sz)
+        specific = self.modality_down_proj(
+            sw(self.modality_gate_up_proj(z[sl], sz)), sz
+        )
         routed[sl].add_(shared + specific)
     return routed
-
-
-@triton.jit
-def _scale(Y, L, S, H: tl.constexpr, D: tl.constexpr, STRIDE: tl.constexpr):
-    t = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1)
-    ptr = Y + (t * H + h) * D + tl.arange(0, D)
-    w = tl.sigmoid(tl.load(L + h * STRIDE + t) - tl.load(S + h))
-    tl.store(ptr, tl.load(ptr).to(tl.float32) * w)
 
 
 def attention(self, x, rope, ctx):
@@ -161,33 +575,47 @@ def attention(self, x, rope, ctx):
     from inference.model import magi2 as m
 
     rows, H, G, D = len(x), self.num_heads_q, self.num_heads_kv, self.head_dim
-    x = self.pre_norm(x, ctx.sizes)
-    gate = self.linear_g(x.float(), ctx.sizes).sigmoid()
+    # Chunked pre_norm + linear_g to eliminate multi-GiB FP32 activation spikes
+    z = x if getattr(ctx, "consume_scratch", False) else torch.empty_like(x)
+    gate = torch.empty((rows, H), dtype=torch.float32, device=x.device)
+    for sl, sz in slices(ctx.sizes, 2048):
+        ns = self.pre_norm(x[sl], sz)
+        z[sl] = ns
+        gate[sl] = self.linear_g(ns.float(), sz).sigmoid()
+        del ns
     fused = os.getenv("MAGI_FUSE_QK", "1") == "1"
     if fused:
         from magi2_gb10.runtime.qk96 import pack
 
         h, g = H // 4, G // 4
-        packed = pack(self, self.linear_qkv(x, ctx.sizes), ctx, rope)
-        del x
+        packed = pack(self, self.linear_qkv(z, ctx.sizes), ctx, rope)
+        del z
     else:
-        q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], 1)
-        q = m.apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
-        k = m.apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
+        q, k, v = self.linear_qkv(z, ctx.sizes).split(
+            [self.q_size, self.kv_size, self.kv_size], 1
+        )
+        q = m.apply_rope(
+            self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope
+        )
+        k = m.apply_rope(
+            self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope
+        )
         v = v.reshape(rows, G, D)[ctx.inv_perm]
         h, g = H // 4, G // 4
         packed = torch.cat([u.reshape(rows, 4, -1, D) for u in (q, k, v)], 2)
-        del q, k, v, x
+        del q, k, v, z
     all_heads = parallel.seq_to_head(packed.flatten(1, 2))
     del packed
     q, k, v = all_heads[: ctx.valid].split([h, g, g], 1)
-    y, lse, _ = m.flash_attn_func(q[None], k[None], v[None], softmax_scale=D**-0.5, return_attn_probs=True)
-    del q, k, v, all_heads
-    y = y[0].contiguous()
+    # Ulysses returns strided views with contiguous head dimensions.
+    # Keep those views, as in the baseline. Padding copies only K/V if needed.
+    del all_heads
     sinks = self.sinks.chunk(4)[parallel.rank()]
-    _scale[(len(y), h)](y, lse, sinks, h, D, lse.stride(1), num_warps=1)
+    plan: Optional[SparsePlan] = getattr(ctx, "sparse_plan", None)
+    y = sparse.sparse_attention_with_sinks(q, k, v, sinks, plan, D**-0.5)
+    del q, k, v
     if len(y) < rows * 4:
-        y = torch.nn.functional.pad(y, (0, 0, 0, 0, 0, rows * 4 - len(y)))
+        y = F.pad(y, (0, 0, 0, 0, 0, rows * 4 - len(y)))
     out = parallel.head_to_seq(y)
     del y
     if fused:

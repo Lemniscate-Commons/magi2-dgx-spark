@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  portable-checks:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile all Python sources
+        run: |
+          python - <<'PY'
+          import pathlib, py_compile
+          files = sorted(
+              p for root in ("src", "scripts", "tests")
+              for p in pathlib.Path(root).rglob("*.py")
+          )
+          for p in files:
+              py_compile.compile(str(p), doraise=True)
+          print(f"Compiled {len(files)} Python files cleanly.")
+          PY
+
+      - name: Check Bash script syntax
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Run portable stdlib unit tests
+        env:
+          PYTHONPATH: src
+        run: python -m unittest -v tests/test_portable.py
+
+      - name: Generic hygiene and provenance scan
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys
+          pat = re.compile(
+              r"(?:\b192\.168\.\d+\.\d+\b"
+              r"|\b10\.\d+\.\d+\.\d+\b"
+              r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b"
+              r"|[A-Za-z]:\\Users\\[^\\\s\"'`]+"
+              r"|/home/[A-Za-z0-9._-]+"
+              r"|/Users/[A-Za-z0-9._-]+"
+              r"|Copyright\s+(?:\(c\)\s*)?\d{4}.*SandAI)",
+              re.I,
+          )
+          hits = []
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts or p.suffix == ".pyc":
+                  continue
+              if p.name in {"ci.yml", "test_portable.py"}:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for m in pat.finditer(txt):
+                  hits.append((str(p), m.group(0)))
+          if hits:
+              print("Hygiene/provenance scan FAILED:", hits)
+              sys.exit(1)
+          print("Generic hygiene and provenance scan: 0 hits.")
+          PY

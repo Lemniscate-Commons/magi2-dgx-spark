@@ -1,57 +1,111 @@
-# Architecture
+# Architecture (`magi2-4xgb10` v1.0)
 
-## Why three processes
+## 1. Hardware Constraints & Why Single-Process Resident Execution Matters
 
-Each GB10 has a single unified memory pool. Linux reported 121.63 GiB per node. CUDA tensors, pinned pages, communication buffers and the filesystem cache compete for those pages. The four nodes partition work explicitly. Free memory on a peer cannot absorb an allocation on the local GPU.
+Each NVIDIA DGX Spark (GB10, Blackwell SM 12.1, `aarch64`) exposes a single unified memory pool (**121.63 GiB** reported by Linux `MemTotal`, **273 GB/s** LPDDR5X bandwidth). CUDA allocations, pinned buffers, NCCL rings, and the Linux page cache all draw from that same pool—memory free on another node cannot cover a local allocation spike.
 
-| Phase | Placement | Lifetime and handoff |
-|---|---|---|
-| A · condition | Qwen3.5-27B TP4, visual tower on all ranks | Rank 0 prepares processor inputs. After the text model is released it encodes media and atomically publishes `cond.pt`. |
-| B · denoise | One local GPU per node, SP4 and EP4 | Rank 0 broadcasts conditions. Each rank loads its own expert weights and the replicated projections. Rank 0 saves finite latents after 16 steps. |
-| C · decode | Rank 0 | Decode video, release the VAE, decode stereo audio, trim or pad to frame duration and mux with FFmpeg. |
+The original v0 launcher isolated Stage A, Stage B, and Stage C across three separate processes (`scripts/run_benchmark_540p.sh`, retained as a reference control). That avoided peak overlap at 540p 2–5 s, but left `85.34 GiB/rank` of DiT weights on every node—too tight for 15-second native 720p (`199,509` tokens) without triggering Linux swap-out (`pswpout > 0`).
 
-The launcher synchronizes all four parents with a short-lived Gloo child after each distributed world exits. Ports MASTER_PORT+1 and +2 are reserved for these barriers. Per-rank outputs live on local storage. Only rank 0 needs the first frame. The launcher uses absolute paths and rejects reuse of a run directory.
+**v1.0 (`unified_resident.py` / `scripts/run_unified.sh`)** runs the entire Stage A → Stage B → Stage C pipeline inside **one persistent four-rank NCCL world** while holding only **69.24 GiB/rank** of resident DiT state, leaving **21.70 GiB** minimum available UMA even at the peak of native 720p 15-second generation—with **zero swap-out pages and zero bytes leaked** between stages.
 
-### A · Encode and exit
+```mermaid
+flowchart LR
+    L["Load Once (17.8 s)<br/>O_DIRECT 69.24 GiB/rank<br/>EP-4 NVFP4 + 1/4 Sharded Dense"]
+    A["Stage A (30.9 s)<br/>2-Layer Streaming BF16 Qwen TP-4<br/>+ Rank-0 Encoder-Only Wan2.2 VAE"]
+    B["Stage B (13.4m 540p / 32.0m 720p)<br/>FlatShards + Fused W4A16 MoE<br/>+ Sparse SM121 Attn + MagCache"]
+    C["Stage C (39.3 s 540p / 67.7 s 720p)<br/>SP-4 Wan2.2 VAE FP32 Strips<br/>+ Rank-0 EAR-VAE + FFmpeg Mux"]
+    I["Hot-Idle (69.27 GiB/rank)<br/>0 B Leak · 0 Swap"]
+    L --> A --> B --> C --> I
+```
 
-The packer builds Qwen on the meta device and partitions fused projections inside each Q/K/V field. Vocabulary partitions mask out-of-range tokens before an all-reduce. Row-parallel projections add a replicated bias once after reduction. The visual tower also splits attention heads. The 27B source stores selected linear-attention parameters in FP32. Runtime casting follows the BF16 reference. Net encoder weights are 13,050,605,624 bytes per rank. The packer checks parameter names, shapes, source dtypes and file size.
+## 2. MAGI-2 Model Geometry & Weight Partitioning
 
-The upstream processor defines visual placeholders and the prompt suffix. Stage A disables prompt enhancement and loads only local assets. Wan2.2 VAE FP32 encodes the first frame and visual references. Audio references use EAR-VAE. Stage B checks geometry against the saved request, uses separate video and audio noise streams and verifies that the first latent frame is unchanged.
+SandAI's MAGI-2 is a **482B** total / **~27B** active joint video-audio DiT:
+- **40 transformer blocks**: 4 dense BF16 boundary layers (`0, 1, 38, 39`) + 36 MoE layers (`2..37`).
+- **Attention**: `64` query heads / `8` KV heads (8:1 GQA), head dimension `128`, 96-dim FourierRoPE, plus **learnable per-head virtual attention sinks** (`out * sigmoid(lse - sinks[h])`) which strictly require an exact log-sum-exp (`LSE`) return from any attention kernel.
+- **MoE (`layers 2..37`)**: `16` MoE heads × `256` experts/head (`top-8` routing). Under EP-4, each rank exclusively owns `4` MoE heads = **`1,024` local NVFP4 experts per layer** (`60.750 GiB/rank`, unchanged across ranks).
+- **Codecs**: `Wan2.2_VAE` (48 latent channels, temporal/spatial stride `[4, 16, 16]`, video `shift = 7.0`) and `EAR-VAE` (44.1 kHz stereo audio, audio `shift = 3.0`).
 
-### B · Mixed precision and rank layout
+### 4-Node Bit-Exact Dense Weight Sharding (`FlatShards`, `runtime/flat_shards.py`)
 
-The 41-shard DiT index contains 856 source keys. Layers 2 through 37 contain 16 MoE heads with 256 experts each. Each rank stores four heads, or 1,024 experts per layer. Shards 1, 2, 3, 40 and 41 remain in their original precision. The CPU packer writes a shared file and four rank files per MoE layer. Extraction saves a separate BF16 copy of the 8,192 × 6,144 split projection. Only the local expert file enters each rank directory.
+Previously, every rank kept an identical copy of the `964` non-expert dense tensors (`pre_adapter`, layers `0..39` attention/MLP/split/merge/shared/modality/mHC/norms, and `post_adapter`) totaling **`26,099,877,376` bytes (`24.307 GiB`)**.
 
-| Component | Representation | Reason |
-|---|---|---|
-| Expert gate/up and down | NVFP4 E2M1, 16-value blocks | One FP32 global scale per expert, FP8 E4M3 block scales. Compare divisors 4 and 6 by squared error and keep 6 on ties. |
-| Selected attention, merge, shared and modality projections | MXFP8 E4M3 with block-32 E8M0 scales | Swizzled 128 × 4 scale layout for hardware GEMM |
-| split_linear | BF16 default, optional MXFP8 | Preserve the projection feeding expert selection |
-| Router, sinks, gate, mHC, norms and outer layers | Source precision | Preserve sensitive operations and avoid changing the boundary layers |
+`FlatShards` (`--shard-dense`, enabled by default in v1.0) partitions all `964` tensors across `42` execution groups (`pre`, `0..39`, `post`):
+1. Every group packs its tensors at 16-byte alignment (`unit = align(group_bytes, 64) // 4`; actual padding across all 42 groups = `0` bytes).
+2. During `O_DIRECT` streaming (`runtime/stream_load.py`), each rank intersects every safetensors payload with `[rank * unit, (rank + 1) * unit)` *before* issuing disk I/O—non-owned bytes are never materialized on the host or GPU.
+3. Each rank owns `6,524,969,344` bytes (`6.077 GiB`) of dense shards plus one reusable `2,510,441,920`-byte (`2.338 GiB`) scratch buffer sized to the largest boundary layer (`layers 0, 1, 38, 39`). All parameter views alias offsets inside this single scratch buffer.
+4. Before entering group `g`, `FlatShards.enter(g)` issues a synchronous `dist.all_gather_into_tensor` over the 200 GbE CX7 ring (`998 ms` per 42-group full step = **`0.63%`** of a 720p step; `179–232 ms` per 4-group skipped step).
+5. **Crucial accuracy win**: because dense weights shrink by **`-16.104 GiB/rank`** (`85.339 → 69.236 GiB`), all 4 boundary layers (`0, 1, 38, 39`) and all 36 `split_linear` projections stay in **original lossless BF16** rather than sacrificing accuracy to MXFP8 boundary quantization.
 
-The BF16 split configuration holds 91,632,567,808 bytes (85.34 GiB) per rank. MXFP8 split holds 89,877,251,584 bytes (83.71 GiB). These counts exclude activations, allocator reserves and host overhead. Native packing stores the even element in the high nibble. FlashInfer uses an asymmetric probe to detect its required order, swaps once at load when necessary and compensates in hybrid A16 lookup.
+| Component | Quantization / Format | Replicated (GiB/rank) | Sharded v1.0 (GiB/rank) | Saved (GiB/rank) |
+|---|---|---:|---:|---:|
+| Local NVFP4 experts (EP-4, 4 heads) | NVFP4 E2M1 + FP8 block-16 + FP32 global | 60.750 | 60.750 | 0.000 |
+| Boundary layers `0, 1, 38, 39` (Attn + MLP) | **Original BF16** | 9.299 | 2.325 | 6.975 |
+| `36 × split_linear` | **Original BF16** | 3.375 | 0.844 | 2.531 |
+| `36 ×` Attn + Modality + Merge + Shared | MXFP8 E4M3 (swizzled `128×4` E8M0) | 10.930 | 2.733 | 8.198 |
+| Adapters, mHC, local FP32 router, norms | Source BF16 / FP32 | 0.985 | 0.246 | 0.739 |
+| **Owned weights subtotal** | — | **85.339** | **66.898** | **18.442** |
+| Reusable gather scratch buffer | `uint8` (`max` boundary layer) | 0.000 | +2.338 | -2.338 |
+| **Total resident DiT footprint** | — | **85.339** | **69.236** | **16.104** |
 
-### Loading and execution
+## 3. Stage A · Same-Process 2-Layer Streaming BF16 Qwen3.5-27B TP-4 (`runtime/streaming_qwen_tp4.py`)
 
-The loader constructs the model on meta, validates contiguous safetensors offsets, shapes, byte counts, dtypes and key coverage, then streams directly into the final tensors. Two aligned 64 MiB pinned buffers alternate behind CUDA events. A background reader uses parallel preadv operations. Large interior reads use O_DIRECT. Small tails and boundary reads use a buffered descriptor. File-specific DONTNEED hints reduce page-cache pressure. For filesystems without direct I/O set `MAGI_IO_DIRECT=0` before launching and record the change.
+Keeping the `69.24 GiB` DiT resident leaves ~`52 GiB` of UMA headroom before Stage B activations. Rather than loading all `64` layers of Qwen3.5-27B simultaneously (`~13.05 GiB/rank` + KV/hidden spikes), Stage A executes inside the resident process:
+- Builds Qwen3.5-27B TP-4 layer shells on `meta` and streams **only 2 BF16 transformer layers at a time** from local safetensors via zero-`mmap` `preadv` + `POSIX_FADV_DONTNEED`, freeing each layer pair immediately after forward execution.
+- Runs the visual tower identically across TP-4 and releases all Qwen buffers before media encoding.
+- On rank 0, loads **encoder-only `Wan2.2_VAE`** (`encoder.*` + `conv1.*` = `~0.41 GiB` FP32, skipping the `2.22 GiB` decoder) to encode the first frame and reference images, plus `EAR-VAE` for any audio references, then broadcasts the condition bundle over NCCL.
+- Result: Stage A drops from `121.34 s` (process startup + cold load + exit) to **`30.26–30.95 s` (`4.0×`)** with **`max_abs = 0.0`** bit-exact equivalence to standalone TP-4 encoding and only `72.27 GiB` CUDA allocation peak (`88.60 GiB` system peak).
 
-The four outer dense MLPs process 2,048-row chunks. Triton kernels fuse SwiGLU, four-stream mHC mixing, 20 Sinkhorn iterations and in-place residual writeback across several launches. Fused QK normalization and the first 96 rotary dimensions feed a single QKV exchange. Native GQA uses 64 query heads and eight KV heads with head dimension 128. Log-sum-exp enables the attention sink scaling. The optional KV gather remains an experimental control.
+## 4. Stage B · Compute Kernels, Sparse Attention & `MagCache`
 
-The default MoE path groups routes by expert on the GPU, transfers 64 boundary values per block of up to 65,536 tokens and processes at most 32,768 routes per batch. A 16-expert workspace bounds unpacking. PyTorch grouped BF16 GEMM follows Triton unpacking. A gather kernel combines the top eight routes without atomic accumulation. The Triton grouped alternative is retained in the parity test. W4A4 uses FlashInfer grouped GEMM and additional activation packing.
+### Fused Triton W4A16 MoE (`runtime/p0_route_fused.py`)
+The v0 MoE path unpacked NVFP4 expert weights into temporary buffers, ran separate `gate_up` projections into large intermediate tensors, applied `SwiGLU7`, then ran `down` and scattered outputs.
+- **v1.0 fused path**:
+  1. Computes exact FP32 routing (`bmm` + sigmoid + bias + top-8 + renormalization; identical indices and probabilities to the reference `einsum`).
+  2. Groups routed tokens per expert inside sequence blocks (`block_s = 100,000` in v1.0; `1` block at 540p `112,728`, `2` blocks at 720p `199,512`), unpacking each 8-expert tile **once** into a bounded workspace.
+  3. Launches a fused Triton `gate_up + SwiGLU7` kernel (`BLOCK_K = 32`, `num_stages = 3`, `schedule="k32wide"`) with zero intermediate `gate/up` allocation, followed by a direct-write `down` GEMM and conflict-free gather (`min_cos = 0.999999998` vs unfused W4A16; `2.023×` single-layer routed speedup at `199,512` tokens).
 
-### Switchless network
+### Fused SM121 Pre/Post/mHC Kernels (`runtime/p0_kernels.py`)
+Triton kernels fuse 4-stream manifold-constrained hyper-connection (`mHC`) mixing with 20 Sinkhorn-Knopp iterations, RMSNorm + QK-Norm + 96-dim FourierRoPE, SwiGLU7, and in-place residual updates. Outer dense MLPs (`layers 0, 1, 38, 39`) chunk rows to cap peak activation memory.
 
-The 10 GbE interface carries rendezvous and Gloo traffic. The data plane uses dual-port ConnectX-7 adapters in physical cycle order. Configure the actual RDMA device names on each host. Host NIC names and RDMA HCA names can differ.
+### Multimodal-Protected Branchless SM121 Block-Sparse Attention (`runtime/sparse_attn_sm121.py`)
+At `199,509` tokens (720p 15 s), full FlashAttention accounts for `152.8 s/step` (`>70%` of a dense step).
+- **Schedule**: Dense full attention on steps `[0, 1, 2, 3, 15]` (protects early global layout and final high-frequency refinement); `30%` block-sparse (`64`-token blocks, selecting `935 / 3,118` KV blocks per query block at 720p) on middle steps `[4..14]`.
+- **Mandatory Hard Protections**:
+  1. **Audio & Text queries (`100%` dense BF16)**: Every audio and text row computes exact full-sequence FlashAttention with zero approximation (verified bit-identical across all 16 Ulysses heads).
+  2. **First-frame I2V anchor**: Always retained in every video query's KV mask.
+  3. **Local temporal window `[t-1, t+1]`**: Preserves continuous motion and transitions.
+  4. **Reference image spans**: Protected quota (with optional `--protect-all-refs` flag for 100% reference retention).
+  5. **Native virtual attention sinks**: The branchless Triton sparse kernel computes exact online softmax `LSE` and applies MAGI-2's `sigmoid(lse - sinks[h])` scaling natively.
 
-For a rank r the adjacent peers are (r+1) and (r+3) modulo four. Rank (r+2) has no direct link. The first exchange delivers both neighbor slices plus half a diagonal payload to each neighbor. The second exchange forwards both halves. The receiver restores row order before converting sequence shards to head shards. The inverse operation uses the same communication primitive. Verify both directions using the communication benchmark before interpreting a timing result.
+### FP8 Log-SNR Secant `MagCache` (`runtime/magcache.py`, `runtime/snapshot.py`, `runtime/flow.py`)
+Clean-room Apache-2.0 implementation of residual step caching with multimodal safety firewalls:
+- **Layer-0 probe gating**: On candidate skip steps (default `[6, 8, 10, 12]`), all 4 ranks evaluate `pre_adapter + Layer 0`, compute relative video and audio velocity drift against the previous step, synchronize `max(rel, video_err, audio_err)` across ranks via `all_reduce(MAX)`, and skip layers `1..38` only when below `thresh` (`0.11`). Skipped steps still execute Layer 39 + `post_adapter` (`6.35 s` vs `117.39 s` at 720p).
+- **Hard firewalls**: Early/late steps `[0, 1, 2, 3, 14, 15]` are never skipped; `max_consec = 1` forbids consecutive skips.
+- **FP8 block-scaled residual snapshots (`snapshot.py`)**: Video velocity residuals are stored in FP8 E4M3 with 128-element FP32 block scales while audio/text tails stay in BF16—saving **`3.32 GiB/rank`** at 720p vs three full BF16 snapshots.
+- **Log-SNR secant extrapolation**: Extrapolates skipped video/audio residuals separately along `log((1 - t) / t)` (`alpha = 0.80`, ratio cap `2.0`), with a `0.70` video-only secant correction on the first active step after a skip.
 
-### C · Output semantics
+## 5. Stage C · 4-Node SP-4 `Wan2.2_VAE FP32` Strip Decoder (`runtime/stage_c_sp4_decode.py`)
 
-Wan2.2 VAE in FP32 is the default. TurboVAED supports BF16 and FP32 comparisons. Frames are rounded to uint8 in chunks and encoded as BT.709 H.264, CRF 14, with 44.1 kHz stereo AAC. At 25 fps the upstream tail rule adds a duplicate frame. Pass `--trim-tail-dup` to Stage C when the native duration is already correct, as in the five-second measurement. Use `--raw` for local RGB and PCM comparisons. Never commit generated files or inputs.
+Decoding `189` native 720p frames in FP32 on a single rank takes `>150 s` and risks a multi-GiB `torch.cat` spike while DiT weights remain resident.
+- **Exact Receptive-Field Partitioning**:
+  1. All 4 ranks load decoder-only `Wan2.2_VAE` (`conv2` + `decoder`, `2.22 GiB` FP32) and replicate `conv1 → middle (global AttentionBlock) → upsamples[0]` at the coarse `2×` spatial grid `(H1, W1) = (2*H_lat, 2*W_lat)` (`80×45` → `160×90` at 720p).
+  2. The longer spatial axis (`H1` for 9:16 portrait, `W1` for 16:9 landscape) splits into 4 load-balanced core strips (`[46, 34, 34, 46]` rows at 720p; `[34, 22, 22, 34]` at 540p) so edge ranks (1 halo) carry wider cores than interior ranks (2 halos).
+  3. Each strip includes an exact **`HALO_H1 = 12`** receptive-field margin derived analytically from `head (1)` + `upsamples[3] (6)` + `upsamples[2] (4+6)` + `upsamples[1] (6+6)`. Zero inter-rank communication is needed inside the decoder layers, and temporal `feat_cache` stays strictly rank-local.
+  4. Each latent frame (`1` RGB frame for `t=0`, `4` RGB frames thereafter) is immediately trimmed, checked for finiteness across ranks, converted to `uint8`, and gathered via ring `dist.all_gather` to rank 0 directly into a preallocated NumPy frame array.
+- **Result**: `67.70 s` at 720p (`39.27 s` at 540p), **`PSNR = 72.68 dB`** vs single-node FP32 (`99.58–99.65%` exact channels, `100% <= 1/255`, max seam error `1` gray level), and `0 B` resident growth after cleanup.
 
-## Failure boundaries
+## 6. Switchless 200 GbE ConnectX-7 Ring (`runtime/cx7_ring.py`)
 
-- An incomplete or incompatible source index fails before loading the DiT. Validate the missing external digest for shard 41 against a trusted distribution separately.
-- Stage once per rank with one writer per destination. A completed conflicting file is refused. Interrupted copies resume only after the prefix matches.
-- A missing rank, bad interface or incompatible NCCL installation may leave peers waiting until timeout. Keep all phase logs and restart with a fresh run ID after diagnosis.
-- For batch work, pass `--cond-list` to Stage B with distinct tags and compatible weight layouts. A probe stops after two steps and produces no completed video. Memory counters in a multi-job process must be differenced at job boundaries.
+- **Control plane**: 10 GbE Ethernet (`enP7s7`) carries PyTorch rendezvous and Gloo metadata.
+- **Data plane**: Dual-port ConnectX-7 adapters connect ranks `(0—1—2—3—0)` in a physical switchless ring (`~24 GB/s` per link). Because diagonal pairs `(0, 2)` and `(1, 3)` have no direct link:
+  - Sequence/head Ulysses `all_to_all` executes in two ring hops (neighbors + half-diagonal payload forwarded on hop 2).
+  - `FlatShards` weight gathers and SP-4 `uint8` strip gathers strictly use NCCL ring `all_gather`, avoiding diagonal P2P stalls.
+
+## 7. Failure Boundaries & Safety Contracts
+
+- **Zero-swap contract**: `runtime/telemetry.py` samples `/proc/meminfo` and `/proc/vmstat` every `50 ms`; production runs verify `delta pswpout == 0` and `VmSwap == 0` on all four ranks.
+- **Pointer-stability contract**: `unified_resident.py` hashes owned tensor `(data_ptr, nbytes)` fingerprints after load, after Stage B, and after Stage C; any unexpected reallocation fails fast.
+- **Clean staging**: `scripts/stage_ep4_cluster.py` refuses conflicting existing targets, validates prefix SHA-256 before resuming `.part` files, and requires separate user verification of shard 41 (not listed in the v0 40-shard manifest).
+- **Direct I/O fallback**: On filesystems without `O_DIRECT` support, set `MAGI_IO_DIRECT=0` before launch and record the setting alongside benchmark logs.
+- **Legacy 3-process reference**: `scripts/run_benchmark_540p.sh` (`stage_a_encode.py` → `stage_b_dit_ep4.py` → `stage_c_decode.py`) remains intact as a process-isolated reference control.

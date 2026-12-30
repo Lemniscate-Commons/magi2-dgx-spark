@@ -1,7 +1,10 @@
-"""Strict safetensors streaming. Two event-fenced pinned slots, no weight mmap. Linux only."""
+"""Strict safetensors streaming. Two event-fenced pinned slots, no weight mmap."""
 
-import os, json, struct
+import json
+import os
+import struct
 from concurrent.futures import ThreadPoolExecutor
+
 import torch
 from torch import nn
 
@@ -17,7 +20,7 @@ TYPES = {
 }
 
 
-def plan(files, targets, skip):
+def plan(files, targets, skip, rank=None, dense=False):
     for path in files:
         with open(path, "rb", buffering=0) as f:
             size = struct.unpack("<Q", f.read(8))[0]
@@ -33,8 +36,37 @@ def plan(files, targets, skip):
                 cursor = hi
                 if skip and ".split_linear.weight.mxfp8_" in key:
                     continue
+                if (
+                    dense
+                    and path.parent.name == "base"
+                    and key.endswith(".weight")
+                    and (key + ".mxfp8_weight") in targets
+                ):
+                    if meta["dtype"] != "BF16" or meta["shape"] != list(
+                        targets[key + ".mxfp8_weight"].shape
+                    ):
+                        raise ValueError("Unexpected dense source")
+                    continue
                 t = targets.pop(key)
-                if list(t.shape) != meta["shape"] or TYPES[meta["dtype"]] != t.dtype or hi - lo != t.nbytes:
+                if rank is not None and key.endswith(
+                    (".moe_mlp.router.weight", ".moe_mlp.router.expert_bias")
+                ):
+                    if (
+                        not 0 <= rank < 4
+                        or meta["shape"] != [4096, *t.shape[1:]]
+                        or t.shape[0] != 1024
+                        or hi - lo != 4 * t.nbytes
+                    ):
+                        raise ValueError("Bad router shard")
+                    lo += rank * t.nbytes
+                    hi = lo + t.nbytes
+                    meta["shape"] = list(t.shape)
+
+                if (
+                    list(t.shape) != meta["shape"]
+                    or TYPES[meta["dtype"]] != t.dtype
+                    or hi - lo != t.nbytes
+                ):
                     raise ValueError((key, t, meta))
                 yield path, key, t, lo + size + 8, hi + size + 8
             if cursor + size + 8 != os.fstat(f.fileno()).st_size:
@@ -59,8 +91,11 @@ def advise_magi(root):
                 os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def stream(model, files, targets, device, skip):
-    entries = list(plan(files, targets, skip))
+def stream(model, files, targets, device, skip, rank=None, dense=False, book=None):
+    direct_bytes = buffered_bytes = 0
+    entries = list(plan(files, targets, skip, rank, dense))
+    if book is not None:
+        entries = list(book.slices(entries))
     stream = torch.cuda.Stream(device=device)
     workers = int(os.environ.get("MAGI_IO_THREADS", "4"))
     direct = os.environ.get("MAGI_IO_DIRECT", "1") == "1"
@@ -93,7 +128,9 @@ def stream(model, files, targets, device, skip):
         # be short. Small tails and boundary chunks use the buffered fd.
         step = CHUNK // workers if n == CHUNK else size
         jobs = [
-            pool.submit(read, fd, views[i][j : min(j + step, size)], offset - prefix + j)
+            pool.submit(
+                read, fd, views[i][j : min(j + step, size)], offset - prefix + j
+            )
             for j in range(0, size, step)
         ]
         for future in jobs:
@@ -118,7 +155,9 @@ def stream(model, files, targets, device, skip):
                     for _, key, t, lo, hi in group:
                         for offset in range(lo, hi, CHUNK):
                             n = min(CHUNK, hi - offset)
-                            use_direct = direct and n >= 1048576 and offset + n + PAGE <= end
+                            use_direct = (
+                                direct and n >= 1048576 and offset + n + PAGE <= end
+                            )
                             yield (
                                 dfd if use_direct else f.fileno(),
                                 key,
@@ -140,9 +179,17 @@ def stream(model, files, targets, device, skip):
         ThreadPoolExecutor(max_workers=1) as reader,
     ):
         for j, (fd, key, t, off, pos, n, use_direct) in enumerate(blocks()):
+            if use_direct:
+                direct_bytes += n
+            else:
+                buffered_bytes += n
             i = j % 2
             future = reader.submit(submit, fd, off, n, i, use_direct)
-            if pos == 0:
+            if pos == 0 and book is not None and key in book.loaded:
+                dest = book.loaded[key]
+                assert dest is t and dest.dtype == torch.uint8
+                stream.wait_stream(torch.cuda.current_stream())
+            elif pos == 0:
                 path, attr = key.rsplit(".", 1)
                 mod = model.get_submodule(path)
                 value = torch.empty_like(t, device=device)
@@ -153,7 +200,14 @@ def stream(model, files, targets, device, skip):
                 stream.wait_stream(torch.cuda.current_stream())
             prefix = future.result()
             with torch.cuda.stream(stream):
-                dest[pos : pos + n].copy_(buffers[i][prefix : prefix + n], non_blocking=True)
+                dest[pos : pos + n].copy_(
+                    buffers[i][prefix : prefix + n], non_blocking=True
+                )
                 fences[i].record()
     stream.synchronize()
+    global streamed
+    streamed = {"direct_bytes": direct_bytes, "buffered_bytes": buffered_bytes}
+    if not direct or direct_bytes == 0:
+        raise RuntimeError("O_DIRECT required")
+    print("IO byte counts", direct_bytes, buffered_bytes, flush=True)
     print("streamed bytes", sum(e[2].nbytes for e in entries), flush=True)

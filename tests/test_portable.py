@@ -2,8 +2,9 @@
 
 import ast
 import json
-from pathlib import Path
 import os
+from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -15,6 +16,19 @@ from magi2_gb10.quant import stage
 from magi2_gb10.quant.manifest import PINS, sha
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+def _load_pure_functions(rel_path: str, names: set[str], extra_globals: dict | None = None) -> dict:
+    """Extract pure top-level helper functions from a GPU module via AST without importing torch."""
+    src = (REPO / rel_path).read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=rel_path)
+    picked = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    if len(picked) != len(names):
+        raise AssertionError(f"Missing helpers in {rel_path}: {names - {n.name for n in picked}}")
+    ns = dict(extra_globals or {})
+    mod = ast.Module(body=picked, type_ignores=[])
+    exec(compile(mod, rel_path, "exec"), ns)
+    return ns
 
 
 class PortableChecks(unittest.TestCase):
@@ -129,6 +143,115 @@ class PortableChecks(unittest.TestCase):
                         self.assertEqual(out.count("--aspect-ratio " + aspect), 2)
                         self.assertEqual(" decode " in out, rank == 0)
             self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_unified_dry_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, PYTHONPATH=str(REPO / "src"))
+            for res, default_sec in (("540p", 5.0), ("720p", 15.0)):
+                cfg = REPO / f"configs/sample_{res}_i2av.example.json"
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "magi2_gb10.runtime.unified_resident",
+                    "--config",
+                    str(cfg),
+                    "--run-dir",
+                    str(Path(folder) / f"run_{res}"),
+                    "--resolution",
+                    res,
+                    "--seconds",
+                    str(default_sec),
+                    "--dry-run",
+                ]
+                out = subprocess.check_output(cmd, env=env, text=True)
+                data = json.loads(out)
+                self.assertEqual(data["mode"], "unified_resident")
+                self.assertEqual(data["resolution"], res)
+                self.assertTrue(data["shard_dense"])
+                self.assertEqual(data["split_dtype"], "bf16")
+                self.assertEqual(data["cache_steps"], [6, 8, 10, 12])
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_flat_shards_pure_math(self):
+        ns = _load_pure_functions("src/magi2_gb10/runtime/flat_shards.py", {"align", "group_of"})
+        align = ns["align"]
+        group_of = ns["group_of"]
+
+        self.assertEqual(align(0, 16), 0)
+        self.assertEqual(align(1, 16), 16)
+        self.assertEqual(align(64, 64), 64)
+        self.assertEqual(align(65, 64), 128)
+
+        self.assertEqual(group_of("pre_adapter.proj.weight"), "pre")
+        self.assertEqual(group_of("post_adapter.out.weight"), "post")
+        self.assertEqual(group_of("block.layers.0.attn.qkv.weight"), 0)
+        self.assertEqual(group_of("block.layers.39.mlp.down.weight"), 39)
+        self.assertIsNone(group_of("block.layers.2.moe_mlp.W_gate_up.weight"))
+        self.assertIsNone(group_of("block.layers.2.moe_mlp.W_down.weight"))
+        self.assertIsNone(group_of("block.layers.2.moe_mlp.router.weight"))
+        with self.assertRaises(ValueError):
+            group_of("unexpected.tensor.weight")
+        with self.assertRaises(ValueError):
+            group_of("block.layers.2.moe_mlp.unknown.weight")
+
+    def test_sp4_strip_geometry(self):
+        ns = _load_pure_functions(
+            "src/magi2_gb10/runtime/stage_c_sp4_decode.py",
+            {"compute_balanced_strips"},
+            {"HALO_H1": 12},
+        )
+        strips_fn = ns["compute_balanced_strips"]
+
+        # Verified 540p (H1=112) and 720p (H1=160) balanced strip geometries
+        s540 = strips_fn(112, 4, 12)
+        self.assertEqual([hi - lo for lo, hi, _, _ in s540], [34, 22, 22, 34])
+        s720 = strips_fn(160, 4, 12)
+        self.assertEqual([hi - lo for lo, hi, _, _ in s720], [46, 34, 34, 46])
+
+        # General invariants across tiny, odd, and large spatial axes
+        for total in (4, 5, 17, 27, 28, 63, 112, 160, 241):
+            strips = strips_fn(total, 4, 12)
+            self.assertEqual(len(strips), 4)
+            self.assertEqual(strips[0][0], 0)
+            self.assertEqual(strips[-1][1], total)
+            for idx, (lo, hi, hlo, hhi) in enumerate(strips):
+                self.assertLess(lo, hi)
+                self.assertEqual(hlo, max(0, lo - 12))
+                self.assertEqual(hhi, min(total, hi + 12))
+                if idx > 0:
+                    self.assertEqual(lo, strips[idx - 1][1])
+
+        with self.assertRaises(ValueError):
+            strips_fn(3, 4, 12)
+        with self.assertRaises(ValueError):
+            strips_fn(160, 2, 12)
+
+    def test_generic_hygiene(self):
+        pat = re.compile(
+            r"(?:\b192\.168\.\d+\.\d+\b"
+            r"|\b10\.\d+\.\d+\.\d+\b"
+            r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b"
+            r"|[A-Za-z]:\\Users\\[^\\\s\"'`]+"
+            r"|/home/[A-Za-z0-9._-]+"
+            r"|/Users/[A-Za-z0-9._-]+"
+            r"|Copyright\s+(?:\(c\)\s*)?\d{4}.*SandAI)",
+            re.I,
+        )
+        hits = []
+        for path in sorted(REPO.rglob("*")):
+            if (
+                not path.is_file()
+                or ".git" in path.parts
+                or "__pycache__" in path.parts
+                or path.suffix == ".pyc"
+            ):
+                continue
+            if path.name in {"ci.yml", "test_portable.py"}:
+                continue
+            txt = path.read_text(encoding="utf-8", errors="ignore")
+            for match in pat.finditer(txt):
+                hits.append((str(path.relative_to(REPO)), match.group(0)))
+        self.assertEqual(hits, [])
 
 
 if __name__ == "__main__":

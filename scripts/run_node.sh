@@ -31,7 +31,8 @@ case "$job" in
     bench) module=bench_cx7_magi2_comm ;;
     encode) module=stage_a_encode_tp4 ;;
     dit) module=stage_b_dit_ep4 ;;
-    *) echo "Expected cpu, verify, bench, encode, dit or decode" >&2; exit 2 ;;
+    unified) module=unified_resident ;;
+    *) echo "Expected cpu, verify, bench, encode, dit, unified or decode" >&2; exit 2 ;;
 esac
 exec "$py" -m torch.distributed.run --nnodes=4 --nproc-per-node=1 --node-rank="$rank" \
     --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" --max-restarts=0 \

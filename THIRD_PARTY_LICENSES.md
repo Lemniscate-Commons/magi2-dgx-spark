@@ -1,28 +1,37 @@
-# External materials and acknowledgments
+# External Materials, Provenance & License Boundaries
 
-[Apache-2.0](LICENSE) covers original contributions in this repository. No model weights, third-party source trees, media or prebuilt kernels are distributed here. File sizes and digests in the [manifest](src/magi2_gb10/quant/manifest.json) identify external checkpoint files. They convey no right to obtain or redistribute them.
+[Apache-2.0](LICENSE) covers **only** the original clean-room code authored in this repository. No model weights, third-party source trees, prebuilt binaries, private prompts, or example likeness media are bundled or redistributed here. File sizes and SHA-256 digests in [manifest.json](src/magi2_gb10/quant/manifest.json) identify official upstream checkpoint shards for integrity checking only and convey no right to redistribute them.
 
-## SandAI MAGI-2
+## 1. SandAI MAGI-2 (Strict Separation Boundary)
 
-The reference checkout is [SandAI-org/MAGI-2 at 7d76568](https://github.com/SandAI-org/MAGI-2/tree/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c). Consult its [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE), [NOTICE](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/NOTICE) and [component terms](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/THIRD_PARTY_LICENSES.md) before downloading or using any materials.
+The reference upstream checkout is [SandAI-org/MAGI-2 at `7d76568`](https://github.com/SandAI-org/MAGI-2/tree/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c). Review its [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE), [NOTICE](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/NOTICE), and [THIRD_PARTY_LICENSES.md](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/THIRD_PARTY_LICENSES.md) before downloading or executing any MAGI materials.
 
-SandAI describes permitted non-commercial uses and requires a separate written license for commercial use, including internal evaluation by a for-profit organization and hosted services. Review the acceptable-use annex, restrictions on training other models with MAGI materials or outputs, and derivative and redistribution obligations. Retain applicable notices, identify modifications and comply with the upstream naming and recipient requirements if distributing derivatives. Locally quantized files remain subject to the applicable upstream terms. This summary does not replace the agreement.
+- **Non-commercial use**: Permitted under the upstream agreement for personal, academic, and non-profit research.
+- **Commercial use**: Requires a separate written commercial license from SandAI, including internal evaluation by a for-profit organization or hosted inference services.
+- **Derivative / quantized checkpoints**: Locally packed NVFP4 / MXFP8 shards (`quant_46/`) generated from SandAI's checkpoints remain derivative materials governed by the MAGI Model Community License Agreement v1.0. This repository ships only clean-room quantization and runtime orchestration code—never converted weights or upstream inference source files.
 
-## Separately obtained components
+## 2. Separately Obtained Open-Source Components
 
-| Component | Role and source | Terms to review |
+All software dependencies and auxiliary codecs below are obtained separately by the user under their respective permissive licenses:
+
+| Component | Role & Upstream Source | Verified License |
 |---|---|---|
-| SandAI MAGI-2 and TurboVAED | [DiT](https://huggingface.co/sand-ai/MAGI-2) and [optional decoder](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) | MAGI agreement and individual distribution notices |
-| Qwen team | [Qwen3.5-27B](https://huggingface.co/Qwen/Qwen3.5-27B), multimodal conditioning | Model card and license at the downloaded revision |
-| Wan team | [Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B), Wan2.2 VAE | Model license and [Wan2.2](https://github.com/Wan-Video/Wan2.2) notices |
-| Eps-Acoustic-Revolution-Lab | [EAR-VAE](https://huggingface.co/earlab/EAR_VAE), stereo codec | Weight terms and [implementation](https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE) notices |
-| [PyTorch](https://github.com/pytorch/pytorch) and [Triton](https://github.com/triton-lang/triton) | Tensor operations and kernel compiler | BSD-style and MIT licenses respectively, with bundled notices |
-| [FlashInfer](https://github.com/flashinfer-ai/flashinfer) | Optional grouped NVFP4 GEMM | Apache-2.0 and backend notices |
-| [Comfy Kitchen](https://github.com/Comfy-Org/comfy-kitchen) | MXFP8 and parity operations | Installed distribution and CUDA component notices |
-| [Transformers](https://github.com/huggingface/transformers), [FFmpeg](https://ffmpeg.org/) | Qwen runtime and media output | Apache-2.0 and the license of the specific FFmpeg build |
+| **SandAI MAGI-2 & TurboVAED** | [DiT](https://huggingface.co/sand-ai/MAGI-2) & [optional decoder](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) | MAGI Model Community License v1.0 |
+| **Qwen3.5-27B** | [Qwen/Qwen3.5-27B](https://huggingface.co/Qwen/Qwen3.5-27B), multimodal text encoder | Apache-2.0 (verify model card at downloaded revision) |
+| **Wan2.2 VAE** | [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) & [Wan-Video/Wan2.2](https://github.com/Wan-Video/Wan2.2) (`vae2_2.py` & published 48-ch stats) | Apache-2.0 |
+| **EAR-VAE** | [Eps-Acoustic-Revolution-Lab/EAR_VAE](https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE), stereo audio codec | Apache-2.0 |
+| **Comfy Kitchen** | [Comfy-Org/comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen), SM121 MXFP8 / CUDA ops | Apache-2.0 |
+| **SageAttention** | [thu-ml/SageAttention](https://github.com/thu-ml/SageAttention), optional SM121 INT8-QK / FP8-PV attention (v1.1 roadmap) | Apache-2.0 |
+| **FlashInfer** | [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer), optional grouped FP4 benchmarks | Apache-2.0 |
+| **PyTorch & Triton** | [pytorch/pytorch](https://github.com/pytorch/pytorch) & [triton-lang/triton](https://github.com/triton-lang/triton) | BSD-3-Clause / MIT |
+| **Transformers & FFmpeg** | [huggingface/transformers](https://github.com/huggingface/transformers) & [FFmpeg](https://ffmpeg.org/) | Apache-2.0 / build-specific LGPL or GPL |
+| **RIFE (optional post-process)** | [nihui/rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) & [hzwer/ECCV2022-RIFE](https://github.com/hzwer/ECCV2022-RIFE) (not bundled) | MIT |
 
-Review the license shipped with each dependency, including NVIDIA CUDA and NCCL, before deploying or redistributing an environment.
+Review NVIDIA CUDA and NCCL license terms in your installed driver/runtime environment before redistributing container images.
 
-## Research references
+## 3. Clean-Room Research Acknowledgments
 
-[Four Over Six](https://arxiv.org/abs/2512.02010) motivates the two scaling candidates. [LightX2V](https://github.com/ModelTC/LightX2V) informs progressive video generation and sparse attention experiments. [DeepSeek](https://github.com/deepseek-ai) research on manifold-constrained hyper-connections informs the four-stream kernel roadmap. These references are acknowledgments. No external research implementation or measured speedup is implied by a roadmap entry.
+- **[Four Over Six](https://arxiv.org/abs/2512.02010)** motivates dual-divisor (`4` vs `6`) NVFP4 block scaling selection in `quant/packing.py`.
+- **[LightX2V](https://github.com/ModelTC/LightX2V)** (Apache-2.0) informs multimodal sparse attention and progressive video inference design.
+- **DeepSeek mHC** research informs our fused four-stream manifold-constrained hyper-connection Triton kernels in `runtime/p0_kernels.py`.
+- **Log-SNR secant residual extrapolation & feedback**: Publicly described at [ai4ai-for-anything.github.io/blog/magi-2](https://ai4ai-for-anything.github.io/blog/magi-2/) (associated with `DAGroup-PKU/RBA-MAGI-2`, which is governed by MAGI Community License v1.0). Our `runtime/snapshot.py`, `runtime/magcache.py`, and `runtime/flow.py` are **100% clean-room Apache-2.0 implementations** authored from scratch from standard mathematical formulas, with zero code copied from `RBA-MAGI-2` or SandAI.

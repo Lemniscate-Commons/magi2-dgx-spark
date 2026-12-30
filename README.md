@@ -1,96 +1,104 @@
-# MAGI-2 on 4× GB10
+# MAGI-2 on 4× NVIDIA GB10 (`magi2-4xgb10` v1.0)
 
 English · [简体中文](README_zh.md)
 
-[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Original code](https://img.shields.io/badge/Original%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
+[![CI](https://img.shields.io/badge/CI-portable%20checks-235789)](.github/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/GB10-4%20%C3%97%20SM121-467A18)](docs/ARCHITECTURE.md) [![Original code](https://img.shields.io/badge/Original%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
-Run SandAI’s 482B MAGI-2 video and audio model across four NVIDIA GB10 systems. This project partitions the encoder and expert weights, streams the DiT from local NVMe and forwards traffic across a switchless ConnectX-7 ring. Input media stays on rank 0.
+Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load, zero swap-out pages, and zero memory leak**.
 
-**Start with W4A16 experts, a BF16 split projection and Wan FP32 decoding.** This combination completed a five-second 720p run at 25 fps with 128,334 valid positions and zero additional Stage B swap-out across all four nodes.
+> **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original clean-room code in this repository. Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No upstream code, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
-> **License boundary.** Apache-2.0 covers original code here. Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately. Read the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE) before use. Commercial use of MAGI materials requires a separate written license. No upstream code tree, checkpoints or example media are bundled.
+## v1.0 Headline Measurements (4× GB10 · 15 s @ 12.5 fps · 16 Steps)
 
-## Measured progression
+All 15-second runs below execute **Stage A + Stage B + Stage C inside one persistent four-rank process** (same 5-shot multimodal prompt, 6 reference images, seed 121, 189 native frames, Wan2.2 VAE FP32, zero swap-out across all 4 nodes):
 
-Historical two-second input at 720 × 1280, 25 fps and 16 denoising steps. The changes reduced load time by **13.3×** and mean step time by **2.52×**. The initial mean covers four ranks and later means use rank 0.
+| Run / Configuration | Valid Tokens | Cache Skips | Load | Stage A (Qwen) | Stage B (DiT) | Stage C (VAE) | **Total Wall** | Resident DiT / Rank | Worst Peak / Min Free | New Swap-Out |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 540p v0 baseline (3-proc) | 112,725 | none | — | 121.34 s | 1,649.38 s | 89.98 s | **31m 01s** | 85.34 GiB | 110.54 / 11.09 GiB | 0 |
+| 540p resident (replicated dense) | 112,725 | `6, 8` | 22.54 s | 29.79 s | 1,096.45 s | 40.05 s | **20m 01s** | 85.34 GiB | 110.46 / 11.16 GiB | 0 |
+| **540p v1.0 (`unified_resident`)** | 112,725 | `6, 8, 10, 12` | 17.99 s | 30.26 s | **802.15 s** | 39.27 s | **15m 07s (`2.05×`)** | **69.24 GiB** | **92.81 / 28.82 GiB** | **0** |
+| **Native 720p v1.0 (`unified_resident`)** | **199,509** | `6, 8, 10, 12` | **17.79 s** | **30.95 s** | **1,921.04 s** | **67.70 s** | **34m 15s** | **69.24 GiB** | **99.92 / 21.70 GiB** | **0** |
 
-| Configuration | Cold load | Mean step |
-|---|---:|---:|
-| Initial mapped loader (720p, 2 s, 25 fps) | 298.52 s | 86.12 s |
-| Buffered streaming and grouped W4A16 (720p, 2 s, 25 fps) | 63.95 s | 36.67 s |
-| O_DIRECT, fused QK and PyTorch grouped GEMM (720p, 2 s, 25 fps) | 22.40 s | 34.12 s |
-| 540p baseline (512 × 896, 2 s, 25 fps, W4A16) | 22.98 s | 17.04 s |
-| 540p baseline (512 × 896, 5 s, 25 fps, W4A16, shared load) | 0 s (resident) | 53.71 s |
+### Six Core v1.0 Engineering Pillars
 
-At 540p, a single `O_DIRECT` Stage B load ran 2 s (272.66 s denoise), 5 s (859.50 s denoise, **2.28× faster** than 720p) and a 15 s @ 12.5 fps two-step probe (75.17 s/step, 107.16 GiB peak) back-to-back with **zero new swap-out pages** across all four nodes and **zero allocator growth** across three hot-idle checkpoints (21.30–23.28 GiB available). See [measurements and limitations](docs/BENCHMARKS.md) for full operator breakdowns, quality metrics, decoder comparisons, hot-idle residency numbers and 720p/540p capacity probes.
+1. **4-Node Bit-Exact Dense Weight Sharding (`FlatShards`, `--shard-dense`)**: Shards `24.31 GiB` of replicated dense weights (`964` tensors across `pre`, layers `0–39`, `post`) across 4 nodes via synchronous 200 GbE CX7 `all_gather_into_tensor` (`998 ms/step` = **`0.63%`** of a 720p step, `23.39 GB/s` = `97.5%` CX7 line rate). Drops resident DiT from **`85.34 → 69.24 GiB/rank` (`-16.10 GiB/rank`)** while keeping boundary layers `0, 1, 38, 39` and all 36 `split_linear` projections in **original lossless BF16** (`max_abs = 0.0` byte-exact & forward-exact).
+2. **Mathematically Equivalent Fused Triton W4A16 MoE (`p0_route_fused.py`)**: Single-pass NVFP4 expert unpack + fused `gate_up + SwiGLU7` + direct-write `down` (`2.02×` single-layer routed speedup at `199,512` tokens, **`cos = 0.999999998`** vs unfused W4A16; `1.73×` end-to-end MoE speedup at 540p: `35.89 → 20.69 s/step`).
+3. **Same-Process 2-Layer Streaming BF16 Qwen3.5-27B TP-4 (`streaming_qwen_tp4.py`)**: Streams 2 layers at a time via zero-mmap `preadv` + `POSIX_FADV_DONTNEED` + encoder-only Wan2.2 VAE (`0.41 GiB`) while the DiT stays resident (`121.34 → 30.26–30.95 s`, **`4.0×`**, **`max_abs = 0.0`** bit-exact parity).
+4. **Multimodal-Protected Branchless SM121 Sparse Triton Attention (`sparse_attn_sm121.py`)**: `30%` block-sparse KV selection with exact mandatory protection for Audio/Text queries (`100%` dense BF16), first-frame I2V anchor, `[t-1, t+1]` local window, reference spans, and native learnable per-head attention sinks (`sigmoid(lse - sinks)`).
+5. **FP8 Log-SNR Secant `MagCache` (`magcache.py`, `snapshot.py`, `flow.py`)**: Rank-synchronous Layer-0 probe gating (`max(rel, video_err, audio_err) <= thresh`), isolated skips only (`max_consec = 1`), protected early/late steps `[0, 1, 2, 3, 14, 15]`, FP8 block-scaled residual snapshots (`-3.32 GiB` saved at 720p), and modality-split Log-SNR extrapolation (`PSNR = 38.01 dB`, `PCM cos = 0.9953` on paired 5 s gate).
+6. **Same-Process 4-Node SP-4 `Wan2.2_VAE FP32` Strip Decoder (`stage_c_sp4_decode.py`)**: Replicates coarse `conv1 → middle (global attn) → upsamples[0]`, then splits the longer spatial axis into 4 load-balanced strips with exact `±12`-row receptive-field halos and streams `uint8` chunks to rank 0 (`89.98 → 39.27 s` at 540p / `67.70 s` at 720p, **`PSNR = 72.68 dB`**, `100% <= 1 ULP`, `0` seams, `0 B` resident leak).
 
-## Hardware and execution model
+> **Equivalence Precision Note.** Do not treat the entire pipeline as end-to-end lossless: dense sharding, streaming Qwen, and SP-4 decoding are bit-exact / `≤ 1 ULP`, and fused W4A16 is equivalent to unfused NVFP4 W4A16 (Layer-02 NVFP4 W4A16 + MXFP8 vs BF16 measures `cos = 0.982728`, `SNR = 14.64 dB`, top-8 overlap `95.61%`), whereas 30% sparse attention and MagCache are bounded approximations. See the complete [4-Tier Error Budget & Equivalence Ledger](docs/ERROR_BUDGET.md).
+
+## Single-Process Resident Topology
 
 ```mermaid
 flowchart TB
-    M["10 GbE · enP7s7 · Gloo / rendezvous"]
-    A["Rank 0 · GB10 · NVMe"]
-    B["Rank 1 · GB10 · NVMe"]
-    C["Rank 2 · GB10 · NVMe"]
-    D["Rank 3 · GB10 · NVMe"]
+    M["10 GbE · enP7s7 · Gloo / Rendezvous"]
+    A["Rank 0 · GB10 · 69.24 GiB DiT + Media I/O"]
+    B["Rank 1 · GB10 · 69.24 GiB DiT"]
+    C["Rank 2 · GB10 · 69.24 GiB DiT"]
+    D["Rank 3 · GB10 · 69.24 GiB DiT"]
     M -.-> A
     M -.-> B
     M -.-> C
     M -.-> D
-    A <-->|200 GbE| B
-    B <-->|200 GbE| C
-    C <-->|200 GbE| D
-    D <-->|200 GbE| A
+    A <-->|200 GbE CX7| B
+    B <-->|200 GbE CX7| C
+    C <-->|200 GbE CX7| D
+    D <-->|200 GbE CX7| A
 ```
 
-The dotted links carry control traffic. Each solid edge is a physical 200 GbE link. Opposite ranks split payloads across both neighbors. Rank order must follow the cables. Each node has one CUDA device, a unified memory pool and local NVMe. Linux reported 121.63 GiB per node in the historical run.
+Inside one persistent 4-rank NCCL world (`run_unified.sh`):
+1. **Load once (`~17.8 s`)**: `O_DIRECT` streams `60.75 GiB` EP-4 NVFP4 experts + `1/4` of `24.31 GiB` dense weights + one reusable `2.34 GiB` gather scratch buffer (`69.24 GiB/rank`).
+2. **Stage A (`~30.9 s`)**: 2-layer streaming BF16 Qwen3.5-27B TP-4 + rank-0 encoder-only Wan2.2 VAE (`0.41 GiB`).
+3. **Stage B (`~13.4 min` 540p / `~32.0 min` 720p)**: 16-step denoising with `FlatShards`, fused W4A16 MoE, branchless sparse SM121 attention, Fused mHC, and FP8 Log-SNR `MagCache`.
+4. **Stage C (`~39.3 s` 540p / `~67.7 s` 720p)**: 4-node SP-4 FP32 Wan2.2 VAE strip decode + rank-0 EAR-VAE audio + FFmpeg mux, returning cleanly to `69.27 GiB` (`0 B` leak).
 
-1. **Encode** with Qwen3.5-27B TP4, release the encoder and save conditioning on rank 0.
-2. **Denoise** with EP4 and sequence parallelism. Each rank loads 85.34 GiB of model tensors with the default split.
-3. **Decode** on rank 0 with Wan2.2 VAE and EAR-VAE after all DiT workers exit.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for deep dives.
 
-[Architecture notes](docs/ARCHITECTURE.md) cover routing, precision layouts, page-aligned I/O, Triton kernels and phase boundaries.
+## Hardware & Scope Matrix
+
+| Workload (4× GB10, 128 GB UMA/node) | Valid Tokens | Status | Measured Peak System / Min Free | Notes |
+|---|---:|---|---|---|
+| **540p 2 s / 5 s @ 25 fps** | 27.8k / 70.5k | Verified | `~88–93 GiB` / `28+ GiB` | Fast iteration & paired calibration gate (`~4.5–7.1 min`) |
+| **540p 15 s @ 12.5 fps** | 112,725 | Verified | **`92.81 GiB` / `28.82 GiB`** | **`15m 07s`** end-to-end, `0` swap |
+| **Native 720p 15 s @ 12.5 fps** | **199,509** | **Verified** | **`99.92 GiB` / `21.70 GiB`** | **`34m 15s`** end-to-end, `0` swap, `0 B` leak |
+| Native 720p 15 s @ 25 fps / 1080p | ~372k–450k | Untested | — | Requires attention quantization + schedule tuning (see [Roadmap](docs/ROADMAP.md)) |
 
 ## Quickstart
 
-Use Bash on four Linux aarch64 hosts with compatible CUDA, PyTorch, Triton, Comfy Kitchen, NCCL/RoCE and FFmpeg with H.264/AAC support. The measured setup used Python 3.12, PyTorch 2.13.0, Transformers 5.17.0 and NCCL 2.31.2. Use matching GB10 wheels. The Python installer does not provision drivers or network interfaces.
+Requires four Linux `aarch64` GB10 nodes with CUDA 13.0, PyTorch 2.13.0, Triton 3.7.1, Comfy Kitchen 0.2.31, Transformers 5.17.0, NCCL 2.31.2 (RoCEv2 over dual-port CX7 ring), and FFmpeg (H.264/AAC).
 
-### 1. Configure each host and obtain external assets
+### 1. Configure hosts & obtain external assets separately
 
 ```bash
 cp configs/cluster.example.env configs/cluster.env
-# Edit configs/cluster.env on each host before continuing.
+# Edit configs/cluster.env on each host in physical CX7 ring order (ranks 0..3).
 source scripts/env.sh
 bash scripts/setup_upstream.sh --instructions
 ```
 
-Set the short hostnames and control IPs in physical ring order, a distinct `MAGI2_RANK` from 0 to 3, and the actual HCA names. Reserve TCP ports 29742–29744 or adjust `MASTER_PORT`. Use absolute paths outside this checkout.
-
-| Variable | Contents |
+| Variable | Purpose |
 |---|---|
 | `MAGI2_UPSTREAM_DIR` | Separate SandAI checkout at `7d76568cc97cae2c9788b4173a9a31cbf7e2f91c` |
-| `MAGI2_SOURCE_DIR` | Complete shared or mounted source tree with `base/`, `text_encoder/`, `vae/`, `ear_vae/` and optional `turbo_vae/` |
-| `MAGI2_MODEL_DIR` | Local rank files under `ep4_ready/rankN/` and rank-zero codecs |
-| `MAGI2_RUN_DIR` | Local receipts, timing JSON, latents and output video |
+| `MAGI2_SOURCE_DIR` | Complete source tree (`base/`, `text_encoder/`, `vae/`, `ear_vae/`) |
+| `MAGI2_MODEL_DIR` | Local rank files (`ep4_ready/rankN/`, `vae/Wan2.2_VAE.pth`, `ear_vae/`) |
+| `MAGI2_RUN_DIR` | Receipts, UMA telemetry, timings JSON, and output MP4 |
 
-The instructions command prints separate Git and Hugging Face CLI commands. Review terms first. Use an acquisition shell with `HF_HUB_OFFLINE` unset, then source the environment again for inference. Plan for roughly 1.03 TB of original assets plus about 279 GB for quantization and BF16 splits. Allow at least 120 GB of local staging space per rank plus outputs. Use one writer for each destination.
-
-### 2. Install on each host
+### 2. Install & verify portable tests on each host
 
 ```bash
 bash scripts/setup_env.sh
 source scripts/env.sh
 "$MAGI2_PYTHON" scripts/deps.py
-"$MAGI2_PYTHON" tests/test_portable.py
+PYTHONPATH=src "$MAGI2_PYTHON" -m unittest -v tests/test_portable.py
 ```
 
-Set `SYSTEM_SITE_PACKAGES=1` for an image with preinstalled compatible CUDA packages. For a local wheel directory set `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` before setup. Stage B uses private ATen operations. Recheck parity whenever the software stack changes.
-
-### 3. Prepare the source tree once
-
-Run on one host with write access to the shared source. The packer reads the original BF16 files and creates `quant_46/`. Checkpoint downloads must be complete. The supplied digest list covers shards 1–40 and audio statistics. Verify shard 41 and auxiliary models independently against trusted sources. Audit checks all 41 headers and the index.
+### 3. Pack NVFP4/MXFP8 shards once & stage per rank
 
 ```bash
+# Once on a host with write access to MAGI2_SOURCE_DIR:
 (
 export CUDA_VISIBLE_DEVICES=""
 "$MAGI2_PYTHON" -m magi2_gb10.quant.watcher --self-test
@@ -98,55 +106,40 @@ export CUDA_VISIBLE_DEVICES=""
 "$MAGI2_PYTHON" scripts/stage_ep4_cluster.py audit
 "$MAGI2_PYTHON" scripts/stage_ep4_cluster.py extract-bf16-split
 )
-```
 
-### 4. Stage and check each rank
-
-Run the following on each host. The staging tool reads mounted files directly. It creates no remote sessions. Start the final communication command on all four hosts together. Confirm NET/IB transport and increasing port counters. Run `bash scripts/run_node.sh "$MAGI2_RANK" verify` on one host with the complete source mounted to inspect layer-02 parity before generating.
-
-```bash
-"$MAGI2_PYTHON" scripts/stage_ep4_cluster.py stage --rank "$MAGI2_RANK" --dry-run
+# On each rank (0..3):
 "$MAGI2_PYTHON" scripts/stage_ep4_cluster.py stage --rank "$MAGI2_RANK"
 bash scripts/run_node.sh "$MAGI2_RANK" cpu
-bash scripts/run_node.sh "$MAGI2_RANK" bench
+bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks; verify NET/IB
 ```
 
-### 5. Launch a 540p image-to-audio-video run
+### 4. Launch v1.0 Single-Process Resident Native 720p (or 540p)
 
-Supply your own first frame on rank 0 at `inputs/waterfall-portrait.png`. Launch the same commands from the repository root on all four hosts with one new run ID. A dry run prints the planned commands without touching the GPU. The 540p preset maps to 512 × 896 in portrait and 896 × 512 in landscape.
+Place your own first-frame image on rank 0 (e.g. `inputs/sample-portrait.png`) and run the same command on all four ranks:
 
 ```bash
-bash scripts/run_benchmark_540p.sh --run-id waterfall01 --aspect 9:16 --dry-run
-bash scripts/run_benchmark_540p.sh --run-id waterfall01 --aspect 9:16
+# Dry-run (validates CLI arguments without initializing CUDA):
+bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
+    --image inputs/sample-portrait.png --dry-run
+
+# Live 4-node Native 720p 15s (69.24 GiB/rank resident, 0 swap):
+bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
+    --image inputs/sample-portrait.png
+
+# Live 4-node 540p 15s (~15m 07s):
+bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
+    --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 
-For the 720p landscape example, supply the wide image and use a fresh ID.
+The original three-process phase-separated launcher remains available as a reference control via `bash scripts/run_benchmark_540p.sh`.
 
-```bash
-bash scripts/run_benchmark_540p.sh --run-id waterfall02 --aspect 16:9 \
-    --config configs/sample_720p_i2av.example.json --image inputs/waterfall-wide.png
-```
+## Documentation & Verification
 
-Read `$MAGI2_RUN_DIR/waterfall01/rank0/output.mp4` and the phase JSON receipts in each rank directory. Check exit codes, swap deltas, NCCL logs and timing records. A missing log leaves transport unverified. Use `--timeout` to change the per-phase limit of 7,200 seconds.
-
-## Precision guide
-
-| Choice | Scope | Advice |
-|---|---|---|
-| `w4a16` | Four-over-six NVFP4 weights unpacked for BF16 grouped GEMM | Default and fastest in the controlled comparison |
-| `flashinfer_hybrid` | A16 for steps 1–2, then A4 video and A16 audio/text | Experimental, 42.74 s per step |
-| `flashinfer_w4a4` | FP4 expert activations throughout | Experimental, 41.44 s per step |
-| `--split-dtype mxfp8` | Replace the BF16 router input projection | Saves about 1.63 GiB per rank, recheck routing |
-| `--video-decoder turbo` | Optional TurboVAED | Faster decode, compare detail using identical latents |
-
-Use `"$MAGI2_PYTHON" -m magi2_gb10.runtime.stage_b_dit_ep4 --help` for Stage B options on a configured cluster. FlashInfer requires the optional `flashinfer` extra and compatible CUDA binaries. Run the ABI probe and parity tests before relying on it. The baseline launcher fixes W4A16 and Wan FP32.
-
-## Tests and next experiments
-
-Run `PYTHONPATH=src python tests/test_portable.py` without model dependencies. With the full environment, the standalone programs in [tests](tests) cover CPU handoffs, four-process Gloo TP/SP, source headers, unpacking, QK packing and grouped kernels. GPU and live-header checks require the corresponding hardware or assets. Keep test outputs local.
-
-The [roadmap](docs/ROADMAP.md) covers progressive resolution, cross-job residency, Blackwell kernels and native 1080p refinement. Proposed gains await measurements.
+- [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — `FlatShards`, streaming Qwen TP-4, branchless sparse Triton attention, fused W4A16 MoE, `MagCache`, SP-4 VAE, and switchless CX7 ring.
+- [Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — Complete v0 and v1.0 540p/720p timings, weight budgets, Layer-02 parity, cache gates, and UMA residency logs.
+- [Error Budget & Troubleshooting (`docs/ERROR_BUDGET.md`)](docs/ERROR_BUDGET.md) — 4-tier equivalence ledger, anti-compounding firewalls, perceptual QA rubric, and known cluster failure modes.
+- [Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — Active v1.1 SM121 SageAttention2 (`2.008×` / `48.50 dB` verified single-node gate) + lossless P0 cleanup targeting `~20–24 min` native 720p, and v1.2 tail-solver research.
 
 ## Attribution
 
-Original contributions are released under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and [third-party terms](THIRD_PARTY_LICENSES.md) for SandAI, Qwen3.5, Wan2.2, EAR-VAE, Triton, FlashInfer, LightX2V and DeepSeek. This is an independent integration.
+Original code is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for all upstream licenses and clean-room research acknowledgments.

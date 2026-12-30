@@ -1,15 +1,26 @@
-MAGI-2 on four GB10 nodes
+MAGI-2 on four GB10 nodes (magi2-4xgb10)
 Copyright 2026 MAGI-2 GB10 Contributors
 
-Apache License 2.0 applies to this project's original contributions.
-This independent project integrates with SandAI MAGI-2 by importing a
-separate checkout. SandAI does not sponsor or endorse this project.
+Apache License 2.0 applies ONLY to the original clean-room code authored
+in this repository. This independent project integrates with SandAI MAGI-2
+at runtime by importing a user-supplied separate checkout. SandAI does not
+sponsor or endorse this project.
 
-SandAI MAGI-2 code and weights are subject to the MAGI Model Community
-License Agreement v1.0 and applicable third-party notices. Commercial
-use of MAGI materials requires a separate written license from SandAI.
-The Apache license here grants no rights to those materials.
+SandAI MAGI-2 inference code, checkpoints, and locally quantized derivative
+shards remain subject to the MAGI Model Community License Agreement v1.0
+and applicable third-party notices. Commercial use of MAGI materials
+requires a separate written license from SandAI. The Apache-2.0 license
+here grants no rights to SandAI MAGI materials.
 
-Acknowledgments include Qwen3.5, Wan2.2 VAE, EAR-VAE, TurboVAED, PyTorch,
-Triton, Comfy Kitchen, FlashInfer, LightX2V and DeepSeek.
-See THIRD_PARTY_LICENSES.md for component sources and scope.
+Published Wan2.2 VAE latent channel statistics (48-channel mean/std) and
+runtime decoder integration reference Alibaba Wan Team's Wan2.2 VAE
+(Apache-2.0).
+
+Acknowledgments include Qwen3.5 (Apache-2.0), Wan2.2 VAE (Apache-2.0),
+EAR-VAE (Apache-2.0), Comfy Kitchen (Apache-2.0), SageAttention (Apache-2.0),
+FlashInfer (Apache-2.0), PyTorch (BSD-3-Clause), Triton (MIT), LightX2V
+(Apache-2.0), DeepSeek mHC research, Practical-RIFE / rife-ncnn-vulkan
+(MIT, optional external post-processing), and public Log-SNR/secant caching
+research (clean-room implementation; no code copied from MAGI-licensed
+downstream repositories). See THIRD_PARTY_LICENSES.md for exact sources
+and licensing boundaries.

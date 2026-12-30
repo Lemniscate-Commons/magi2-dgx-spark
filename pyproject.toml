@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magi2-4xgb10"
-version = "0.1.0"
-description = "Phase-separated MAGI-2 inference and CPU weight packing for four NVIDIA GB10 nodes"
+version = "1.0.0"
+description = "Single-process resident MAGI-2 (482B) inference with 4-node dense sharding, fused W4A16 MoE, sparse SM121 attention and SP-4 FP32 VAE on four NVIDIA GB10 nodes"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -20,6 +20,7 @@ runtime = [
   "numpy>=1.26", "soundfile>=0.12.1", "pillow>=10", "imageio[ffmpeg]==2.37.3",
   "einops>=0.8", "diffusers==0.38.0", "pydantic==2.12.2", "openai>=2",
 ]
+sage = ["sageattention>=2.2.0"]
 flashinfer = ["flashinfer-python==0.7.8"]
 test = ["av>=16"]
 

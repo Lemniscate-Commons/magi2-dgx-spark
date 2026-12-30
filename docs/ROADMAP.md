@@ -1,35 +1,48 @@
-# Experiments and acceptance criteria
+# Roadmap & Research Boundaries (`magi2-4xgb10`)
 
-The current baseline is W4A16 with a BF16 split, direct reads and Wan FP32 decode. Figures below are design targets or estimates. See [measurements](BENCHMARKS.md) for completed runs.
+## Completed — v1.0 (Released 30 December 2026)
 
-## 1. Establish the 540p baseline
+All v1.0 architectural milestones are implemented and verified on four GB10 nodes with zero swap-out and zero resident leak:
+- [x] **540p 15 s @ 12.5 fps**: `31m 01s → 15m 07s` (`2.05×`, `92.81 GiB` peak, `28.82 GiB` min free).
+- [x] **Native 720p 15 s @ 12.5 fps**: **`34m 15s`** (`199,509` tokens, `69.24 GiB/rank` resident, `99.92 GiB` peak, `21.70 GiB` min free, `0` swap, `0 B` leak).
+- [x] Single-process resident Stage A (`streaming_qwen_tp4.py`) + Stage B (`flat_shards.py`, `p0_route_fused.py`, `sparse_attn_sm121.py`, `magcache.py`) + Stage C (`stage_c_sp4_decode.py`).
 
-Run the supplied I2AV configuration at 25 fps. Preserve seed, reference policy and duration, then compare a matched 720p run. Capture end-to-end wall time, each phase, valid tokens, worst-node memory, swap deltas, native frames and audio length. The 540p preset produces 512 × 896 or 896 × 512. Record actual dimensions.
+---
 
-Test a LightX2V-inspired progressive 540p → 720p schedule and a separate RIFE interpolation pass. **2.27×** is a target for the complete pipeline. Include refinement, interpolation, decoding and mux costs. Compare motion boundaries, temporal artifacts, audio alignment and fine detail against native 720p. Identify interpolated frames explicitly.
+## Active — v1.1: Native 720p Attention & Lossless P0 Speedup (Target: `34m 15s → ~20–24 min`)
 
-## 2. Batch and cross-job residency
+At native 720p (`199,509` tokens), attention accounts for **66.5%** of active step time (`104.9 s` mean, `152.8 s` on dense steps). v1.1 targets attention and remaining lossless MoE overhead **without breaking MAGI-2's learnable sinks or small-face detail**:
 
-Stage B can already consume a condition list under one load. Measure cold and warm runs separately before adding longer-lived processes.
+| Priority | Work Item | Verified Gate / Target | Status |
+|---|---|---|---|
+| **Stage 0 Gate** | Single-node SM121 `sageattn_qk_int8_pv_fp8_cuda` (`per_warp`, `fp32+fp32`, `return_lse=True`, `smooth_k=True`) at full `S = 199,509` | **PASSED**: `1.903 s/layer` (`76.12 s / 40 layers` = **`2.008×`** vs `152.83 s` BF16), `cos = 0.9999935`, `SNR = 48.50 dB`, `lse max_abs = 0.0154`, `0` overflow, `0` swap | **Gate Passed** |
+| **P0 (Lossless)** | Raise `block_s: 100,000 → 200,000` in `p0_route_fused.py` (stops unpacking 1,024 experts twice/layer at 720p) + fused Triton `modality_rms_norm` + single-quant stacked `[shared_gate_up; modality_gate_up]` in `p0_kernels.py` | `-1.5 to -2.0 min` across all active steps; `block_s=200k` bit-exact, fused shared+modality `cos >= 0.9999` | In progress |
+| **P1 (Dense Attn)** | Integrate `SageAttention2` (`return_lse=True` + `.contiguous()` Ulysses wrapper + exact BF16 overwrite on the `2,093` audio/text rows) on dense steps | `-4.5 to -6.0 min` at 720p; 5 s paired gate (SFace drop `<= 0.01`, eye/teeth sharpness `[0.92, 1.08]`) | In progress |
+| **P2 (Sparse Attn)** | Upgrade `sparse_attn_sm121.py` Triton kernel to `INT8-QK` (+ optional block-transposed `FP8 E4M3 PV`) within SM121's `<99 KiB` shared-memory budget (`num_stages=3`) while preserving exact multimodal masks and native sinks | `-2.0 to -3.1 min` at 720p; `cos >= 0.9992` vs BF16 sparse on identical mask | In progress |
+| **P3 (Quality-First Policy)** | **100% mandatory protection for identity reference blocks** (`~130` blocks, ~`+0 s` cost; vs full `--protect-all-refs`), and **protect all 5 tail steps `11–15`** by replacing `[6, 8, 10, 12]` with either 3 skips `[6, 8, 10]` or early-shifted `[4, 6, 8, 10]` (defaulting to conservative 3 skips `[6, 8, 10]` if `idx=4` shows any perceptual regression) | Eliminate late-step small-face softening while staying in `~20–24 min` total | In progress |
 
-- Stream two BF16 Qwen3.5 layers at a time in the same process, targeting about **3.23 GiB** of working storage. Compare hidden states and visual features with TP4 encode-and-exit. Include staging buffers in peak measurements.
-- Partition Wan2.2 VAE into exact strips over four ranks. Determine the required spatial halo and temporal context, verify edge pixels and seams, then stream uint8 output into the encoder.
-- Chunk PreAdapter and PostAdapter operations without changing modality order, rotary coordinates, padding or scatter destinations.
-- Evaluate modality-aware weight placement and local router slices. The **4.65–9.54 GiB per-rank reduction** is a planning estimate. Test mixed-modality ranks and the worst imbalance, including migration and synchronization costs.
+---
 
-Require bounded memory across consecutive jobs, cancellation recovery, deterministic isolation of seeds and conditions, and no new swap-out. Retain process separation as the reference.
+## Planned — v1.2: Tail-Step Sampling Quality & Higher-Resolution Cascades
 
-## 3. Blackwell kernel research
+Because MAGI-2 uses `video_shift = 7.0`, the 16-step shifted-Euler schedule is heavily front-loaded: step 13 covers `11.8%` (`0.618 → 0.500`), step 14 covers `18.2%` (`0.500 → 0.318`), and **the final step 15 jumps `31.8%` (`0.318 → 0.000`) in a single first-order Euler step**, amplifying $O(h^2)$ truncation error right when eyes, lips, eyelashes, and fine fabrics crystallize.
 
-1. Evaluate SM120 and SM121 NVFP4 attention with explicit checks for GQA, 96-dimensional RoPE, FP32 sinks and LSE accuracy. Record actual instruction and kernel selection on each architecture.
-2. Compare row-major NVFP4 MoE with the current swizzled storage and W4A16. Time quantization, padding, rearrangement, GEMM and reduction independently. Confirm nibble order with asymmetric values.
-3. Evaluate LightX2V-style multimodal sparse Sage2 with dense conditioning and protected audio/text paths. Check cross-modal alignment and quality at each sparsity level.
-4. Prototype a single-pass four-stream mHC CUDA kernel. Compare output against the 20-iteration reference across uneven sequence lengths and measure register pressure and occupancy.
+1. **Zero-Cost 2nd-Order Tail Integrator (`+0 s`)**: Apply non-uniform Adams-Bashforth 2 / DPM-Solver++ 2M multi-step integration on tail steps `13–15` using already-computed velocity fields $(v_{i-1}, v_i)$—zero extra DiT forward passes.
+2. **17-Step Tail Split (`+1.3–1.8 min` post-v1.1)**: Split the final `0.318 → 0.000` jump at `t = 0.16`, halving maximum step size and cutting local truncation error by `4×`.
+3. **Shift Re-Allocation Study**: Compare `video_shift = 5.5–6.0` vs `7.0` at 720p so early near-zero-delta steps donate budget to late high-frequency detail while keeping step 15 exact BF16 dense.
+4. **Temporally Consistent 540p → 720p / 1080p 4-Step Refinement**: Evaluate progressive refinement strictly behind temporal `x-t` shimmer gates and blind A/B review against native 720p.
 
-Promote a backend only after layer replay, a controlled end-to-end comparison and human review. Higher nominal arithmetic throughput alone cannot establish a win.
+---
 
-## 4. Longer sequences and native 1080p
+## Explicit NO-GO & Freeze List (Ruled Out by Live Measurement / Source Audit)
 
-Test evenly interleaved O_DIRECT NVMe hybrid streaming with explicit prefetch deadlines and a bounded staging area. Track read amplification, cold and warm throughput, stalls, CUDA free memory and swap. Begin with two-step capacity probes before a complete sequence.
+To save contributors wasted cycles, the following paths were audited and explicitly **rejected or frozen** on 4× GB10:
 
-Study native 1080p FourierRope coordinate handling and a four-step refinement pass. Validate positional scaling, frame geometry, first-frame preservation and audio length. Compare with native 720p and a simple upscale. No native 1080p result or full 348k-token run has been established.
+| Candidate | Decision | Root Cause |
+|---|---|---|
+| `comfy_kitchen.sol_attn` & `ck.int8_attention` | **NO-GO** | Missing `LSE` return breaks MAGI-2's learnable sinks (`sigmoid(lse - sinks)`); no native 8:1 GQA; `tau = -4.0` is `~99.997%` dense and regresses sparse steps. |
+| FlashInfer `W4A4` / `W4A8` routed MoE | **REJECTED** | Measured slower (`41.44 s` vs `36.67 s` W4A16) and severe quality loss (`23.49 dB` PSNR) on GB10's `273 GB/s` UMA. |
+| Double-buffered async `FlatShards` prefetch | **FROZEN** | Synchronous CX7 gather is already only `0.998 s/step` (`0.63%`, `~12.8 s/film`); async requires a second NCCL group, `+2.34–2.84 GiB` extra scratch, and steals SMs from compute-bound attention. |
+| Aggressive 2-dense-step `[0, 15]` or 6-skip cache | **REJECTED** | Breaks cross-shot composition, audio synchronization, and small-face fidelity; `15 min` native 720p is physically unrealistic without severe quality degradation. |
+| 2-bit QTIP expert compression | **FROZEN** | `FlatShards` already provides `21.70 GiB` free UMA at 720p with zero accuracy loss; 2-bit codebook overhead hurts both quality and bandwidth. |
+| Single-GPU `96 GB` workstation as SM121 tuning proxy | **NO-GO** | Cannot host MAGI-2's `287 GB` 4-bit DiT, and `128 MiB` L2 fits an entire 720p KV head (`102 MB`) while GB10's `24 MiB` L2 is `4×` smaller—roofline tuning must run directly on SM121. |

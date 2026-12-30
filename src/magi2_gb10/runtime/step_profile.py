@@ -1,6 +1,7 @@
 """CUDA event spans on the calling stream. Collective spans include layout and wait."""
 
 from collections import defaultdict
+
 import torch
 
 
@@ -8,21 +9,43 @@ class StepProfile:
     def __init__(self, net, parallel, mag):
         self.spans = []
         self.scope = "other"
-        self.wrap(net.block.layers[2], "forward", "layer02")
+        self.originals = []
+        from magi2_gb10.runtime import p0_kernels as p0
+        from magi2_gb10.runtime import p0_route_fused
+
+        self.wrap(p0_route_fused, "routing", "routed")
+        from magi2_gb10.runtime import sparse_attn_sm121 as sparse
+
+        for name in ("pre", "post_and_pre", "post_mix"):
+            self.wrap(p0, name, "mhc")
+        self.wrap(sparse, "sparse_attention_with_sinks", "flash")
         for layer in net.block.layers:
             self.wrap(layer.attention, "forward", "attention")
-            self.wrap(layer.mlp, "forward", "moe" if hasattr(layer.mlp, "moe_mlp") else "dense")
+            self.wrap(
+                layer.mlp,
+                "forward",
+                "moe" if hasattr(layer.mlp, "moe_mlp") else "dense",
+            )
         for name in ("seq_to_head", "head_to_seq", "gather_rows"):
             self.wrap(parallel, name, "comm")
-        self.wrap(mag, "flash_attn_func", "flash")
+
+    def close(self):
+        for obj, attr, fn in reversed(self.originals):
+            setattr(obj, attr, fn)
+        self.originals.clear()
+        self.spans.clear()
 
     def wrap(self, obj, attr, kind):
         fn = getattr(obj, attr)
+        self.originals.append((obj, attr, fn))
 
         def measured(*a, **kw):
             parent = self.scope
             self.scope = kind
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start, end = (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
             start.record()
             try:
                 return fn(*a, **kw)
@@ -40,5 +63,7 @@ class StepProfile:
             ms[kind + "_ms"] += dt
             if kind == "comm" and parent != "other":
                 ms[parent + "_ms"] -= dt
+        ms["attention_calls"] = sum(k == "attention" for k, *_ in self.spans)
+        ms["flash_calls"] = sum(k == "flash" for k, *_ in self.spans)
         self.spans.clear()
         return dict(ms)

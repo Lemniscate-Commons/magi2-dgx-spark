@@ -20,7 +20,6 @@ from inference.infra import parallel
 from inference.model import magi2 as mag
 
 from magi2_gb10.runtime.precision import sm121_mxfp8_linear
-
 from magi2_gb10.paths import CONFIG, SOURCE
 
 PROJ = (
@@ -50,10 +49,14 @@ def chunk_pre(self, s, ctx):
         offsets = [0]
         for n in ctx.sizes:
             offsets.append(offsets[-1] + n)
-        sizes = [max(0, min(i + 1024, b) - max(i, a)) for a, b in zip(offsets, offsets[1:])]
+        sizes = [
+            max(0, min(i + 1024, b) - max(i, a)) for a, b in zip(offsets, offsets[1:])
+        ]
         from types import SimpleNamespace
 
-        pieces.append(mag.HyperConnection.pre(self, s[i : i + 1024], SimpleNamespace(sizes=sizes)))
+        pieces.append(
+            mag.HyperConnection.pre(self, s[i : i + 1024], SimpleNamespace(sizes=sizes))
+        )
     return tuple(torch.cat(v) for v in zip(*pieces))
 
 
@@ -149,7 +152,9 @@ class MX(nn.Module):
         return torch.cat(
             [
                 sm121_mxfp8_linear(rows, b, c)
-                for rows, b, c in zip(x.split(sizes), q.chunk(self.groups), s.chunk(self.groups))
+                for rows, b, c in zip(
+                    x.split(sizes), q.chunk(self.groups), s.chunk(self.groups)
+                )
                 if len(rows)
             ]
         )
@@ -176,7 +181,11 @@ def routing(m, x, max_routes=131072):
                     return
                 tokens = torch.cat([b[1] for b in batch])
                 indices = [b[0] for b in batch]
-                rows = block[:, h].index_select(0, tokens // m.top_k).split([len(b[1]) for b in batch])
+                rows = (
+                    block[:, h]
+                    .index_select(0, tokens // m.top_k)
+                    .split([len(b[1]) for b in batch])
+                )
                 outs = m.evaluate(rows, indices)
                 weights = probs[h].flatten()[tokens, None]
                 result[begin : begin + len(block), h].index_add_(
@@ -198,6 +207,13 @@ def routing(m, x, max_routes=131072):
 
 
 class EP(mag.MultiHeadMoE):
+    def _route(self, x):
+        if self.router.weight.size(0) == self.local_heads * self.num_experts:
+            from magi2_gb10.runtime import p0_route_fused
+
+            return p0_route_fused.bmm_route(self, x)
+        return super()._route(x)
+
     def evaluate(self, xs, ids):
         gu = self.W_gate_up.apply_many(xs, ids, self.swap)
         hid = [mag.swiglu7(y).to(y.dtype) for y in gu]
@@ -208,13 +224,28 @@ class EP(mag.MultiHeadMoE):
         heads = parallel.seq_to_head(x.view(len(x), self.num_heads, self.d_head))
         from magi2_gb10.runtime import p0_route
 
+        if self.backend == "w4a16" and getattr(self, "fused", False):
+            from magi2_gb10.runtime import p0_route_fused
+
+            out = p0_route_fused.routing(
+                self,
+                heads,
+                byte_table(heads.device),
+                self.indirect,
+                getattr(self, "breakdown", None),
+                reuse_heads=True,
+            )
+            return parallel.head_to_seq(out).reshape(len(x), -1)
+
         if getattr(self, "capture", False):
             self.sample = heads.detach()
             self.capture = False
         lut = byte_table(heads.device)
         if self.swap:
             lut = reverse_table(heads.device)
-        if self.backend == "w4a16" or (self.backend == "flashinfer_hybrid" and self.step < 2):
+        if self.backend == "w4a16" or (
+            self.backend == "flashinfer_hybrid" and self.step < 2
+        ):
             out = p0_route.routing(self, heads, lut)
         else:
             from magi2_gb10.runtime import fi_batched
@@ -225,7 +256,9 @@ class EP(mag.MultiHeadMoE):
                 video, other = self.indices
                 out = torch.empty_like(heads)
                 if len(video):
-                    out.index_copy_(0, video, fi_batched.routing(self, heads.index_select(0, video)))
+                    out.index_copy_(
+                        0, video, fi_batched.routing(self, heads.index_select(0, video))
+                    )
                 if len(other):
                     out.index_copy_(
                         0,
@@ -240,10 +273,18 @@ class KVAttention(mag.Attention):
         rows, H, G, D = len(x), self.num_heads_q, self.num_heads_kv, self.head_dim
         x = self.pre_norm(x, ctx.sizes)
         gate = self.linear_g(x.float(), ctx.sizes).sigmoid()
-        q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], 1)
-        q = mag.apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
-        k = mag.apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
-        kv = parallel.gather_rows(torch.stack([k, v.reshape(rows, G, D)[ctx.inv_perm]], 1))[: ctx.valid]
+        q, k, v = self.linear_qkv(x, ctx.sizes).split(
+            [self.q_size, self.kv_size, self.kv_size], 1
+        )
+        q = mag.apply_rope(
+            self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope
+        )
+        k = mag.apply_rope(
+            self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope
+        )
+        kv = parallel.gather_rows(
+            torch.stack([k, v.reshape(rows, G, D)[ctx.inv_perm]], 1)
+        )[: ctx.valid]
         valid = max(0, min(rows, ctx.valid - parallel.rank() * rows))
         y = torch.zeros_like(q)
         if valid:
@@ -254,11 +295,33 @@ class KVAttention(mag.Attention):
                 softmax_scale=D**-0.5,
                 return_attn_probs=True,
             )
-            y[:valid] = (o[0].float() * torch.sigmoid(lse[0].T - self.sinks)[..., None]).bfloat16()
-        return self.linear_proj((y[ctx.perm].float() * gate[..., None]).flatten(1).bfloat16(), ctx.sizes)
+            y[:valid] = (
+                o[0].float() * torch.sigmoid(lse[0].T - self.sinks)[..., None]
+            ).bfloat16()
+        return self.linear_proj(
+            (y[ctx.perm].float() * gate[..., None]).flatten(1).bfloat16(), ctx.sizes
+        )
 
 
-def build(rank, split="bf16", backend="w4a16", kv=False, config=CONFIG):
+DENSE = (
+    "attention.linear_qkv",
+    "attention.linear_proj",
+    "mlp.gate_up_proj",
+    "mlp.down_proj",
+)
+
+
+def build(
+    rank,
+    split="bf16",
+    backend="w4a16",
+    kv=False,
+    config=CONFIG,
+    dense_mxfp8=False,
+    local_router=False,
+    fused=False,
+    indirect=False,
+):
     if split not in ("bf16", "mxfp8") or backend not in (
         "w4a16",
         "flashinfer_w4a4",
@@ -271,19 +334,23 @@ def build(rank, split="bf16", backend="w4a16", kv=False, config=CONFIG):
         torch.device("meta"),
     ):
         model = mag.Magi2Transformer(load_config(str(config)).arch_config)
-    index = SOURCE / "base" if Path(config) == CONFIG else Path(config).parent
-    idx = json.loads((index / "model.safetensors.index.json").read_text())["weight_map"]
+    idx = json.loads((LAB / "evidence/dit.index.json").read_text())["weight_map"]
     if len(idx) != 856 or set(idx) != set(model.state_dict()):
         raise ValueError(set(idx) ^ set(model.state_dict()))
 
     for i, l in enumerate(model.block.layers):
         l.forward = p0.layer.__get__(l)
-        l.mlp.forward = (p0.moe if hasattr(l.mlp, "moe_mlp") else p0.dense).__get__(l.mlp)
+        l.mlp.forward = (p0.moe if hasattr(l.mlp, "moe_mlp") else p0.dense).__get__(
+            l.mlp
+        )
         if not kv:
             l.attention.forward = p0.attention.__get__(l.attention)
         if kv:
             l.attention.__class__ = KVAttention
         if not 2 <= i <= 37:
+            if dense_mxfp8:
+                for path in DENSE:
+                    l.set_submodule(path, MX(l.get_submodule(path)))
             continue
         for path in PROJ + (("mlp.split_linear",) if split == "mxfp8" else ()):
             l.set_submodule(path, MX(l.get_submodule(path)))
@@ -292,6 +359,14 @@ def build(rank, split="bf16", backend="w4a16", kv=False, config=CONFIG):
         m.swap = None
         m.backend = backend
         m.step = 0
+        m.fused = fused
+        m.indirect = indirect
+        if local_router:
+            assert m.local_heads == 4 and m.head_start == rank * 4
+            count = m.local_heads * m.num_experts
+            m.router.weight = nn.Parameter(m.router.weight[:count], requires_grad=False)
+            m.router.expert_bias = m.router.expert_bias[:count]
+
         for k in ["W_gate_up", "W_down"]:
             shape = getattr(m, k).shape
             delattr(m, k)
@@ -299,15 +374,54 @@ def build(rank, split="bf16", backend="w4a16", kv=False, config=CONFIG):
     return model.eval().requires_grad_(False)
 
 
-def load(root, rank, split, backend, kv, device):
-    model = build(rank, split, backend, kv, root / "base/config.json")
+def load(
+    root,
+    rank,
+    split,
+    backend,
+    kv,
+    device,
+    dense_mxfp8=False,
+    local_router=False,
+    fused=False,
+    indirect=False,
+    shard_dense=False,
+):
+    model = build(
+        rank,
+        split,
+        backend,
+        kv,
+        root / "base/config.json",
+        dense_mxfp8,
+        local_router,
+        fused,
+        indirect,
+    )
     if backend.startswith("flashinfer_"):
         swap = fi.probe(device)
         for m in model.modules():
             if isinstance(m, EP):
                 m.swap = swap
     targets = model.state_dict()
-    files = [root / f"base/model-{i:05d}-of-00041.safetensors" for i in [1, 2, 3, 40, 41]]
+    book = None
+    if shard_dense:
+        from magi2_gb10.runtime.flat_shards import FlatShards
+
+        if not (
+            local_router
+            and not dense_mxfp8
+            and split == "bf16"
+            and backend == "w4a16"
+            and fused
+        ):
+            raise ValueError(
+                "Sharding requires the original BF16 boundaries/split, W4A16 and local router"
+            )
+        book = FlatShards(targets, rank, device)
+    files = [
+        root / f"base/model-{i:05d}-of-00041.safetensors" for i in [1, 2, 3, 40, 41]
+    ]
     for i in range(2, 38):
         p = root / f"quant_46/layer_{i:02d}"
         files.extend(
@@ -318,7 +432,20 @@ def load(root, rank, split, backend, kv, device):
         )
         if split == "bf16":
             files.append(p / "split_linear_bf16.safetensors")
-    stream(model, files, targets, device, split == "bf16")
+    if dense_mxfp8:
+        files.append(root / "quant_46/dense_0_1_38_39_mxfp8.safetensors")
+    stream(
+        model,
+        files,
+        targets,
+        device,
+        split == "bf16",
+        rank=rank if local_router else None,
+        dense=dense_mxfp8,
+        book=book,
+    )
+    if book is not None:
+        book.bind(model)
     if backend.startswith("flashinfer_") and swap:
         for m in model.modules():
             if isinstance(m, EP):
