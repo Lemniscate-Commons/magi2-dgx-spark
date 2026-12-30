@@ -18,8 +18,11 @@ The headline time adds the slowest rank in each of encoding, denoising and decod
 | 720p text only | **22m 47s** | 1,367.33 |
 | 720p first frame and six reference groups | **27m 44s** | 1,664.12 |
 | Same 720p input after the driver update, before cooling adjustment | **27m 52s** | 1,672.46 |
+| Same 720p input after cooling and allocator changes | **27m 32s** | 1,651.78 |
 
-The two 720p jobs after the update ran in one session, reference first, with **50m 40s** of warm work, one weight load and **0 B** growth in live CUDA allocations on all ranks. Driver 580.178.04 and 580.196.11 produced identical latents, RGB and PCM on this one fixed reference input. The slowest node previously reached 87 °C. Hardware, prompt length, cooling and cache state matter. The text-only cases have fewer tokens and no identity anchor.
+On the clean v1.2.0 code checkout (`df980f84db`), the guided job took 30.74 s for A, 1,552.35 s for B and 68.69 s for C. Minimum available memory was 21.12 GiB. The fourth node peaked at 76 °C with no recorded thermal throttling. Both cooling and software changed, so this pair cannot isolate their individual effects. A 65-frame 540p text-only smoke test followed in the same workers in 204.94 s, with unchanged weight addresses, 0 B of live allocation growth and zero new swap-out on all four hosts.
+
+Before the cooling change, the two 720p jobs after the update ran in one session, reference first, with **50m 40s** of warm work, one weight load and **0 B** growth in live CUDA allocations on all ranks. Driver 580.178.04 and 580.196.11 produced identical latents, RGB and PCM on this one fixed reference input. The slowest node previously reached 87 °C. Hardware, prompt length, cooling and cache state matter. The text-only cases have fewer tokens and no identity anchor.
 
 The default uses the IEEE router (tile 8), Path 1A sparse attention at 30% with two leading identity references protected where available, and potential cache reuse at steps 6, 8 and 10. Steps 0 and 1 use BF16. Steps 2, 3 and 15 use SageAttention in the middle 36 layers. Choose `--profile v1.1` for C1 and a full BF16 last step or `--profile v1.0` for the original BF16 attention path. See [benchmarks](docs/BENCHMARKS.md) for the scope and limits of the quality checks.
 

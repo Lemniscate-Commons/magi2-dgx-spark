@@ -6,6 +6,7 @@
 - Made Path 1A, IEEE routing with tile 8, and a 36-layer SageAttention tail the default. Retained the v1.0 and v1.1 presets. Release unused CUDA chunks before steps 2, 4 and 15 and after decode, with a low-UMA guard at 6 GiB.
 - Checked Comfy Kitchen 0.2.41 against installed files, exposed duplicate metadata, isolated per-rank compiler caches, and verified the NCCL 2.31.2 provider on CUDA 13.0.
 - Measured warm generation at 9m 18s for 540p text, 22m 47s for 720p text and 27m 44s for the original 720p guided case. The updated driver reproduced its latents, raw RGB and PCM exactly. See [measurements](docs/BENCHMARKS.md).
+- Verified the clean v1.2.0 code on four nodes after the cooling change. The same 720p case took 27m 32s warm (1,651.778 s) and reproduced the original latent file, 189 raw RGB frames and stereo PCM byte for byte. The following 540p text smoke used the same loaded weights. Both idle checkpoints matched the baseline allocation exactly.
 
 ## v1.1.0 — 2026-12-30
 

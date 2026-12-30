@@ -19,6 +19,30 @@ The last two 720p requests on the updated driver took 3,039.79 s warm in aggrega
 
 The guided small-face score averages four look medians on a fixed subject cohort. The result was 0.648116, close to the v1.0 control of 0.6484. Chrome remains sensitive to reflections and occlusion. A matching file on one input does not establish perceptual equivalence across other prompts. Pure text has no fixed identity target. The old Comfy Kitchen 0.2.31 metadata disagreed with the live files. Current version checks use the imported path and the package RECORD.
 
+## Clean v1.2.0 code verification after the cooling change
+
+Four clean clones of `df980f84db` ran one queue with no lab overlay. One worker on each node loaded the model once. The reference and text jobs shared the same worker PIDs and model storage addresses. The second request specified 512 × 896 and 65 frames at 12.5 fps (5.20 s), with no image, reference groups or frame-zero replacement. At 32,129 tokens the nominal budget was 151 blocks and the selector used 171 of 503. The mask needed up to 139 mandatory blocks and reserved 32 more for dynamic selection, raising retention to 34.0%. This is a smoke test only.
+
+| Run | A (s) | B (s) | C (s) | Warm (s) | Minimum available (GiB) |
+|---|---:|---:|---:|---:|---:|
+| 720p guided, original | 30.228 | 1,565.501 | 68.396 | 1,664.125 | 20.012 |
+| 720p guided, updated driver | 30.126 | 1,573.605 | 68.733 | 1,672.463 | 15.452 |
+| 720p guided, after cooling and allocator changes | 30.740 | 1,552.351 | 68.687 | 1,651.778 | 21.117 |
+| 540p text only, 65-frame smoke | 10.744 | 178.575 | 15.616 | 204.935 | 29.028 |
+
+The queue took 1,856.713 s warm. The longest start-to-exit worker time was 1,887.503 s, including a single 17.394 s load. Guided throughput changed by +0.75% against the original and +1.25% against the pre-cooling run. Headroom changed by +5.665 GiB against the latter. All ranks executed the four scheduled allocator releases with 622.0 ms mean total release time per worker for the guided job.
+
+| Node | Busy SM MHz before → after | Peak °C | Thermal events SW / HW |
+|---|---:|---:|---:|
+| 1 | 2295.6 → 2305.8 | 84 → 78 | 0 / 0 → 0 / 0 |
+| 2 | 2315.9 → 2337.9 | 85 → 75 | 0 / 0 → 0 / 0 |
+| 3 | 2318.8 → 2336.3 | 83 → 76 | 1 / 0 → 0 / 0 |
+| 4 | 2216.8 → 2264.0 | 87 → 76 | 230 / 11 → 0 / 0 |
+
+GPU telemetry was sampled about once a second. Busy samples require at least 80% utilization. The comparison changes both airflow and runtime. It is a single paired reproduction with no isolated estimate of the cooling effect. All four hosts recorded zero swap-out, zero network socket fallback and zero additional live CUDA bytes between requests and after the final decode. Allocation invariance does not imply constant allocator reserves or physical memory use.
+
+The original latent archive, all 189 RGB frames, raw audio and native MP4 were bit-identical. The small-face mean was 0.648116 on 103 matched frames out of 105. The conditioning archive represents the requested duration as a float instead of an integer. The eight conditioning tensor payloads are identical.
+
 ## v1.1.0 historical · 720p integration benchmark
 
 The candidate policy was measured in the integration runner with the same five-shot input, six image references, first frame, seed 121, 199,509 valid tokens, 12.5 fps and 16 steps. Times below include process startup and exit. Stage times are separate maxima across ranks. Interpolation, loudness calibration and transfer are outside the native wall time. The packaged runner has separate short smoke tests.
