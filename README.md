@@ -1,4 +1,4 @@
-# MAGI-2 on 4× NVIDIA GB10 (`magi2-4xgb10` v1.0)
+# MAGI-2 on 4× NVIDIA GB10 (`magi2-4xgb10` v1.1.0)
 
 English · [简体中文](README_zh.md)
 
@@ -7,6 +7,14 @@ English · [简体中文](README_zh.md)
 Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load, zero new swap-out pages, and zero memory leak**.
 
 > **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+## v1.1.0 candidate
+
+On four GB10 nodes the five-look 720p benchmark took **30m 46s** (1,845.60 s), down **10.2%** from 34m 15s. The busiest node reached 99.24 GiB of system memory. All four reported zero new swap-out pages and zero bytes of growth in live CUDA allocations between the idle samples after denoising and decoding. These figures come from the measured integration run. Release-tree smoke tests use shorter inputs. Interpolation and loudness processing are separate.
+
+The default profile protects the first two image references as identity portraits. Put those images first in the request. If the references have a different role, choose `--no-protect-id-refs`. Steps 0, 1 and 15 stay dense BF16. At steps 2 and 3, SageAttention 2.2.0 runs the middle 36 layers. Other active steps use 30% protected sparse attention with INT8 QK and BF16 PV. Only steps 6, 8 and 10 may reuse the cache.
+
+**Review status** — Full-speed review is pending. The Chrome mirror can cover the eyes and the Magenta turn can sweep hair across the face. See the [paired measurements](docs/BENCHMARKS.md) and [quality limits](docs/ERROR_BUDGET.md). Use `--profile v1.0` for the original BF16 attention, router schedule and four cache positions without SageAttention.
 
 ## v1.0 Headline Measurements (4× GB10 · 15 s @ 12.5 fps · 16 Steps)
 
@@ -57,7 +65,7 @@ Inside one persistent 4-rank NCCL world (`run_unified.sh`):
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for deep dives.
 
-## Hardware & Scope Matrix
+## v1.0 Hardware & Scope Matrix
 
 | Workload (4× GB10, 128 GB UMA/node) | Valid Tokens | Status | Measured Peak System / Min Free | Notes |
 |---|---:|---|---|---|
@@ -94,6 +102,8 @@ Verify shard 41 (`base/model-00041-of-00041.safetensors`, outside the 40-shard m
 
 ```bash
 bash scripts/setup_env.sh
+# Install the SM121-compatible SageAttention 2.2.0 build on each node for v1.1.
+.venv/bin/python -m pip install -e ".[sage]"
 source scripts/env.sh
 "$MAGI2_PYTHON" scripts/deps.py
 PYTHONPATH=src "$MAGI2_PYTHON" -m unittest -v tests/test_portable.py
@@ -117,7 +127,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks; verify NET/IB
 ```
 
-### 4. Launch v1.0 Single-Process Resident Native 720p (or 540p)
+### 4. Launch v1.1 Single-Process Resident Native 720p (or 540p)
 
 Place your own first-frame image on rank 0 (e.g. `inputs/sample-portrait.png`) and run the same command on all four ranks:
 
@@ -131,7 +141,7 @@ bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --s
     --image inputs/sample-portrait.png
 
 # Live 4-node 540p 15s (~15m 07s):
-bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
+bash scripts/run_unified.sh --run-id demo540 --profile v1.0 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
     --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 
@@ -140,9 +150,9 @@ The original three-process phase-separated launcher remains available as a refer
 ## Documentation & Verification
 
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — `FlatShards`, streaming Qwen TP-4, branchless sparse Triton attention, fused W4A16 MoE, `MagCache`, SP-4 VAE, and switchless CX7 ring.
-- [Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — Complete v0 and v1.0 540p/720p timings, weight budgets, Layer-02 parity, cache gates, and UMA residency logs.
+- [Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — v1.1 candidate and prior 540p/720p timings, weight budgets, Layer-02 parity, cache gates, and UMA residency logs.
 - [Error Budget & Troubleshooting (`docs/ERROR_BUDGET.md`)](docs/ERROR_BUDGET.md) — 4-tier equivalence ledger, anti-compounding firewalls, perceptual QA rubric, and known cluster failure modes.
-- [Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — Active v1.1 SM121 SageAttention2 (`2.008×` / `48.50 dB` verified single-node gate) + lossless P0 cleanup targeting `~20–24 min` native 720p, and v1.2 tail-solver research.
+- [Roadmap](docs/ROADMAP.md) — v1.1 measurements and a 25–27 minute research target for v1.2.
 
 ## Attribution
 

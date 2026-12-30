@@ -1,8 +1,46 @@
-# Four-Node Measurements (`magi2-4xgb10` v1.0)
+# Four-node measurements
 
 All measurements below were collected on a four-node NVIDIA DGX Spark (GB10, Blackwell SM 12.1, `aarch64`, 121.63 GiB Linux `MemTotal` / node, dual-port 200 GbE switchless ConnectX-7 ring, 10 GbE `enP7s7` control plane, CUDA 13.0, PyTorch `2.13.0+cu130`, Triton `3.7.1`, Comfy Kitchen `0.2.31`, NCCL `2.31.2`). Private prompts, reference portraits, and raw media are excluded; public configs provide sanitized replacement templates.
 
 ---
+
+## v1.1.0 candidate · 720p integration benchmark
+
+The candidate policy was measured in the integration runner with the same five-shot input, six image references, first frame, seed 121, 199,509 valid tokens, 12.5 fps and 16 steps. Times below include process startup and exit. Stage times are separate maxima across ranks. Interpolation, loudness calibration and transfer are outside the native wall time. The packaged runner has separate short smoke tests.
+
+| Configuration | Load s | Stage A s | Stage B s | Stage C s | Wall s | Peak / minimum available GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| v1.0 | 17.79 | 30.95 | 1,921.04 | 67.70 | 2,055.03 | 99.92 / 21.70 |
+| v1.1 nativeid | 18.15 | 30.19 | 1,716.62 | 67.26 | **1,845.60** | **99.24 / 22.38** |
+
+**30m 46s** represents **10.2% less wall time** than 34m 15s. The run reached 189 native frames. Each node reported zero new swap-out pages, zero B→C idle allocation growth and a matching combined latent digest. The step means below count the flash span within attention, and include synchronous weight gathers in communication.
+
+| Rank 0 events | Steps | Mean wall s | Attention ms | Flash ms | MoE ms | mHC ms | Comm ms | Dense ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Active | 13 | 130.708 | 82427.19 | 75933.62 | 31845.57 | 3766.55 | 9423.02 | 1852.26 |
+| Dense attention | 5 | 182.340 | 133579.04 | 127070.46 | 31796.55 | 3765.92 | 10072.69 | 1853.98 |
+| Sparse attention | 8 | 98.438 | 50457.28 | 43973.09 | 31876.21 | 3766.94 | 9016.98 | 1851.19 |
+| Cache reuse | 3 | 5.628 | 2655.27 | 2238.75 | 0.00 | 200.28 | 491.02 | 928.18 |
+
+### One change per experiment
+
+All five measurements share a byte-identical conditioning package. The comparison fixes 107 small-face timestamps on v1.0 at a maximum face height of one eighth of the frame. The three 30% reference policies below each matched 106 of those timestamps. We report the unweighted mean of per-look medians across looks 2–5, recalculating the common timestamp set for each contrast.
+
+| Run | Wall s | Change from the named control | Result |
+|---|---:|---|---|
+| nativebase | 1,847.44 | Original reference quota with three reuses | Small-face score 0.6097 |
+| **nativeid** | **1,845.60** | Protect the leading portrait pair | **0.6333** on the same 106 timestamps, compared with 0.6484 on v1.0 |
+| nativeall | 1,849.59 | All six spans protected | 0.6215, lower than nativeid |
+| nativeid4 | 1,754.34 | Also reuse step 4 | Rejected. Onset F1 0.928 and Chrome mouth ratio 0.895 against v1.0 |
+| native24 | 1,780.25 | 748 of 3,118 blocks with the portrait pair | Rejected. Against nativeid, small-face score fell from 0.6333 to 0.6231 and Chrome small-face p10 from 0.2023 to 0.1576 |
+
+The 24% run saved 65.35 s against nativeid. Its paired PCM cosine was 0.99795, onset F1 was 0.98462 and all eye/mouth ratios were within 0.92–1.08. Cobalt, Chrome and Laser whole-look p10 dropped by 0.0369, 0.0482 and 0.0763. The four cuts stayed aligned. No 24% preset was promoted.
+
+### Short controls and precision
+
+With only the routing and normalization changes enabled, two paired five-second controls matched the previous latent bytes, RGB frames, PCM and H.264/AAC file hashes. Denoising dropped from 541.91 to 522.31 s without skips and from 428.90 to 414.20 s with the legacy four skips. At full length the corrected Sage path reached at least 1.934× on captured layer-2 data with worst LSE error 0.07529 or less. C1 reached 1.287× on the slowest of four rank slices, counting selection and protected audio/text rows. These are kernel measurements.
+
+Full-length identity and timing regressions remain in the [error budget](ERROR_BUDGET.md). The earlier 540p time belongs to v1.0. No new full-length 540p number is claimed.
 
 ## 1. v1.0 Headline Progression (15 s · 12.5 fps · 16 Steps · 5-Shot Multi-Ref I2AV)
 

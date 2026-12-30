@@ -1,7 +1,7 @@
 """MAGI-2 on four SM121 nodes.
 
 Fused BF16 mHC projection approximates the original FP32 reduction. Attention
-uses exact dense operations for audio/text rows and configured dense steps.
+keeps audio/text query rows exact and dispatches dense layers by profile.
 Sparse video and reference rows can still affect audio in later layers.
 The optional MagCache policy must be calibrated on an uncached run.
 """
@@ -450,6 +450,7 @@ def transformer_forward(self, x, text, coords, modality, time_features, valid):
     ctx = ForwardContext(modality, valid)
     ctx.sparse_plan = getattr(self, "_sparse_plan", None)
     ctx.consume_scratch = not torch.is_grad_enabled()
+    ctx.fast_norm = getattr(self, "fast_norm", False)
     sorted_modality = modality[ctx.perm]
     hidden = chunked_pre_adapter(self.pre_adapter, x[ctx.perm], text, sorted_modality)
     hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)
@@ -579,6 +580,16 @@ def dense(self, x, ctx):
 
 
 def moe(self, x, ctx):
+    if not getattr(ctx, "fast_norm", False):
+        return moe_v10(self, x, ctx)
+    from magi2_gb10.runtime.pointwise import modality_rms_norm, paired_add
+
+    z = modality_rms_norm(self.pre_norm, x, ctx.sizes, getattr(ctx, "consume_scratch", False))
+    routed = self.merge_linear(self.moe_mlp(self.split_linear(z)))
+    return paired_add(self, z, ctx.sizes, routed)
+
+
+def moe_v10(self, x, ctx):
     z = x if getattr(ctx, "consume_scratch", False) else torch.empty_like(x)
     for sl, sz in slices(ctx.sizes):
         z[sl] = self.pre_norm(x[sl], sz)
@@ -597,14 +608,19 @@ def attention(self, x, rope, ctx):
     from inference.model import magi2 as m
 
     rows, H, G, D = len(x), self.num_heads_q, self.num_heads_kv, self.head_dim
-    # Chunked pre_norm + linear_g to eliminate multi-GiB FP32 activation spikes
-    z = x if getattr(ctx, "consume_scratch", False) else torch.empty_like(x)
-    gate = torch.empty((rows, H), dtype=torch.float32, device=x.device)
-    for sl, sz in slices(ctx.sizes, 2048):
-        ns = self.pre_norm(x[sl], sz)
-        z[sl] = ns
-        gate[sl] = self.linear_g(ns.float(), sz).sigmoid()
-        del ns
+    if getattr(ctx, "fast_norm", False):
+        from magi2_gb10.runtime.pointwise import attention_inputs
+
+        z, gate = attention_inputs(self, x, ctx)
+    else:
+        # Chunked pre_norm + linear_g to eliminate multi-GiB FP32 activation spikes
+        z = x if getattr(ctx, "consume_scratch", False) else torch.empty_like(x)
+        gate = torch.empty((rows, H), dtype=torch.float32, device=x.device)
+        for sl, sz in slices(ctx.sizes, 2048):
+            ns = self.pre_norm(x[sl], sz)
+            z[sl] = ns
+            gate[sl] = self.linear_g(ns.float(), sz).sigmoid()
+            del ns
     fused = os.getenv("MAGI_FUSE_QK", "1") == "1"
     if fused:
         from magi2_gb10.runtime.qk96 import pack
@@ -635,6 +651,8 @@ def attention(self, x, rope, ctx):
     del all_heads
     sinks = self.sinks.chunk(4)[parallel.rank()]
     plan: Optional[SparsePlan] = getattr(ctx, "sparse_plan", None)
+    if plan is not None:
+        plan.layer_index = self.layer_index
     y = sparse.sparse_attention_with_sinks(q, k, v, sinks, plan, D**-0.5)
     del q, k, v
     if len(y) < rows * 4:

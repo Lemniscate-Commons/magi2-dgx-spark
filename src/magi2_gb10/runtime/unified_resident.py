@@ -11,6 +11,7 @@ acceptance checks.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import asdict
 import gc
 import hashlib
@@ -106,30 +107,110 @@ def _compute_tail_dup(fps: float, native_frames: int, seconds: float, trim_tail_
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Single-process resident MAGI-2 inference on 4xGB10")
     ap.add_argument("--config", required=True, help="JSON request config (prompt, resolution, seconds, etc.)")
-    ap.add_argument("--image", default=None, help="First-frame PNG/JPG path (overrides config image/images[aspect])")
+    ap.add_argument(
+        "--image", default=None, help="First-frame PNG/JPG path (overrides config image/images[aspect])"
+    )
     ap.add_argument("--run-dir", required=True, help="New output directory for receipts, timings and video")
     ap.add_argument("--resolution", choices=("540p", "720p"), default=None)
     ap.add_argument("--aspect", choices=("9:16", "16:9"), default=None)
     ap.add_argument("--seconds", type=float, default=None)
     ap.add_argument("--fps", type=float, default=None)
     ap.add_argument("--seed", type=int, default=None)
-    ap.add_argument("--shard-dense", action="store_true", default=True, help="Shard replicated dense weights across 4 ranks (default)")
+    ap.add_argument(
+        "--shard-dense",
+        action="store_true",
+        default=True,
+        help="Shard replicated dense weights across 4 ranks (default)",
+    )
     ap.add_argument("--no-shard-dense", dest="shard_dense", action="store_false")
     ap.add_argument("--split-dtype", choices=("bf16", "mxfp8"), default="bf16")
-    ap.add_argument("--keep-frac", type=float, default=0.30, help="Block-sparse KV retention fraction")
-    ap.add_argument("--dense-steps", type=int, nargs="*", default=[0, 1, 2, 3, 15])
-    ap.add_argument("--protect-all-refs", action="store_true", default=False)
-    ap.add_argument("--cache-steps", type=int, nargs="*", default=[6, 8, 10, 12], help="Allowed isolated MagCache skip steps (empty disables)")
+    ap.add_argument("--profile", choices=("v1.1", "v1.0"), default="v1.1")
+    ap.add_argument("--attn-backend", choices=("sage", "bf16"), default=None)
+    ap.add_argument("--sparse-backend", choices=("c1", "bf16"), default=None)
+    keep = ap.add_mutually_exclusive_group()
+    keep.add_argument(
+        "--keep-frac",
+        type=float,
+        default=0.30,
+        help="Requested fraction, raised when mandatory coverage needs more blocks",
+    )
+    keep.add_argument("--no-sparse", action="store_true", help="Force dense BF16 on every attention layer")
+    ap.add_argument("--exact-steps", type=int, nargs="+", default=[0, 1, 15])
+    ap.add_argument(
+        "--probe-start",
+        type=int,
+        default=0,
+        help="Execute this many real prefix steps before the measured --limit window",
+    )
+    ap.add_argument(
+        "--audit-selection",
+        action="store_true",
+        help="Verify actual per-head selections at the first sparse layer 2",
+    )
+    ap.add_argument(
+        "--dense-steps", "--dense", dest="dense_steps", type=int, nargs="+", default=[0, 1, 2, 3, 15]
+    )
+    refs = ap.add_mutually_exclusive_group()
+    refs.add_argument("--protect-all-refs", action="store_true")
+    refs.add_argument(
+        "--protect-id-refs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep up to two leading portrait references for all video queries",
+    )
+    ap.add_argument(
+        "--cache-steps",
+        type=int,
+        nargs="*",
+        default=None,
+        help="Allowed isolated MagCache skip steps (empty disables)",
+    )
     ap.add_argument("--cache-thresh", type=float, default=0.11)
     ap.add_argument("--limit", type=int, default=16, help="Number of denoising steps to execute (1..16)")
-    ap.add_argument("--decode-probe", action="store_true", default=False, help="Run Stage C decode check during partial (--limit < 16) probes")
-    ap.add_argument("--trim-tail-dup", action="store_true", default=False, help="Disable 25 fps tail-frame duplication when native frames < target")
-    ap.add_argument("--replace-frame0", action="store_true", default=True, help="Replace decoded frame 0 with exact Lanczos RGB anchor (default)")
+    ap.add_argument(
+        "--decode-probe",
+        action="store_true",
+        default=False,
+        help="Run Stage C decode check during partial (--limit < 16) probes",
+    )
+    ap.add_argument(
+        "--trim-tail-dup",
+        action="store_true",
+        default=False,
+        help="Disable 25 fps tail-frame duplication when native frames < target",
+    )
+    ap.add_argument(
+        "--replace-frame0",
+        action="store_true",
+        default=True,
+        help="Replace decoded frame 0 with exact Lanczos RGB anchor (default)",
+    )
     ap.add_argument("--no-replace-frame0", dest="replace_frame0", action="store_false")
     ap.add_argument("--loudnorm", action="store_true", default=False)
-    ap.add_argument("--allow-swap", action="store_true", default=False, help="Allow non-zero host swap-out deltas instead of failing")
+    ap.add_argument(
+        "--allow-swap",
+        action="store_true",
+        default=False,
+        help="Allow non-zero host swap-out deltas instead of failing",
+    )
     ap.add_argument("--dry-run", action="store_true", default=False)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    legacy = args.profile == "v1.0"
+    if args.no_sparse:
+        args.keep_frac = 1.0
+    if args.keep_frac == 1.0:
+        args.attn_backend = args.sparse_backend = "bf16"
+    if args.attn_backend is None:
+        args.attn_backend = "bf16" if legacy else "sage"
+    if args.sparse_backend is None:
+        args.sparse_backend = "bf16" if legacy else "c1"
+    if args.protect_id_refs is None:
+        args.protect_id_refs = not legacy and not args.protect_all_refs and args.keep_frac < 1.0
+    if args.cache_steps is None:
+        args.cache_steps = [6, 8, 10, 12] if legacy else [6, 8, 10]
+    if legacy and (args.protect_id_refs or args.attn_backend != "bf16" or args.sparse_backend != "bf16"):
+        ap.error("The v1.0 profile requires the original BF16 attention policy")
+    return args
 
 
 def _validate_args(args: argparse.Namespace, spec: dict) -> None:
@@ -137,10 +218,29 @@ def _validate_args(args: argparse.Namespace, spec: dict) -> None:
         raise ValueError("--keep-frac must be in (0, 1]")
     if not (1 <= args.limit <= 16):
         raise ValueError("--limit must be in [1, 16]")
+    if args.probe_start < 0 or (args.probe_start and args.probe_start + args.limit >= 16):
+        raise ValueError("A probe window must end before the complete sixteen-step run")
+    for label, values in [
+        ("exact", args.exact_steps),
+        ("dense", args.dense_steps),
+        ("cache", args.cache_steps),
+    ]:
+        if len(set(values)) != len(values) or not set(values).issubset(range(16)):
+            raise ValueError(f"Invalid or duplicate {label} step")
+    if args.limit == 16 and not {0, 1, 15}.issubset(args.dense_steps):
+        raise ValueError("Full runs require dense steps 0, 1 and 15")
+    if args.profile == "v1.1" and not {0, 1, 15}.issubset(args.exact_steps):
+        raise ValueError("Preserve exact steps 0, 1 and 15 on the v1.1 dense path")
+    if not 0 <= args.cache_thresh < 1:
+        raise ValueError("Cache threshold must be in [0,1)")
+    if args.profile == "v1.1" and not set(args.cache_steps).issubset({6, 8, 10}):
+        raise ValueError("Only isolated cache steps 6, 8 and 10 passed the v1.1 policy")
+    if args.profile == "v1.0" and (
+        len(args.cache_steps) > 4 or not set(args.cache_steps).issubset(range(4, 14))
+    ):
+        raise ValueError("Use at most four isolated middle skips in v1.0")
     if args.shard_dense and args.split_dtype != "bf16":
         raise ValueError("--shard-dense requires --split-dtype bf16")
-    if any(i < 0 or i >= 16 for i in args.dense_steps):
-        raise ValueError("--dense-steps values must be in 0..15")
     if any(i in args.dense_steps for i in args.cache_steps):
         raise ValueError("Protected dense steps cannot also be in --cache-steps")
     if any(i + 1 in args.cache_steps for i in args.cache_steps):
@@ -211,6 +311,14 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
     if args.dry_run:
         summary = {
             "mode": "unified_resident",
+            "profile": args.profile,
+            "attn_backend": args.attn_backend,
+            "sparse_backend": args.sparse_backend,
+            "exact_steps": args.exact_steps,
+            "protect_id_refs": args.protect_id_refs,
+            "probe_start": args.probe_start,
+            "measured_indices": list(range(args.probe_start, args.probe_start + args.limit)),
+            "audit_selection": args.audit_selection,
             "config": spec["config"],
             "image": spec["image"],
             "run_dir": str(out_dir),
@@ -268,6 +376,25 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
         dist.init_process_group(backend="nccl", device_id=torch.device("cuda:0"))
     device = parallel.init_distributed()
     rank = parallel.rank()
+    if (
+        deps is None
+        and args.attn_backend == "sage"
+        and any(i < args.probe_start + args.limit and i not in args.exact_steps for i in args.dense_steps)
+    ):
+        # Check the called API before loading the persistent weights. All ranks
+        # must participate even if only one installation is incomplete.
+        try:
+            from sageattention import sageattn_qk_int8_pv_fp8_cuda
+
+            present = callable(sageattn_qk_int8_pv_fp8_cuda)
+        except Exception as exc:
+            print(f"SageAttention import failed on rank {rank}: {exc}", flush=True)
+            present = False
+        try:
+            _verify_all(torch, dist, present, "Install SageAttention 2.2.0 or choose --profile v1.0", device)
+        except Exception:
+            dist.destroy_process_group()
+            raise
 
     # Refuse reusing an existing non-empty run directory and verify rank-0 anchor before loading 69 GiB.
     dir_ok = not (out_dir.exists() and any(out_dir.iterdir()))
@@ -302,6 +429,10 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
             indirect=True,
             shard_dense=args.shard_dense,
         )
+        net.fast_norm = args.profile == "v1.1"
+        for expert in net.modules():
+            if isinstance(expert, sm.EP):
+                expert.legacy = not net.fast_norm
         net.forward = sm.p0.transformer_forward.__get__(net)
         _clean(torch, dist)
         trace.end()
@@ -354,8 +485,14 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
             keep_frac=args.keep_frac,
             dense_steps=tuple(args.dense_steps),
             protect_all_refs=args.protect_all_refs,
+            protect_id_refs=args.protect_id_refs,
+            backend=args.attn_backend,
+            sparse_backend=args.sparse_backend,
+            exact_steps=tuple(args.exact_steps),
         )
-        cache_steps = tuple(args.cache_steps)
+        stop = args.probe_start + args.limit
+        # Never finish a partial probe on a replay with pending feedback.
+        cache_steps = tuple(step for step in args.cache_steps if step + 1 < stop)
         cache_cfg = MagCacheConfig(
             enabled=bool(cache_steps) or args.limit < 16,
             pressure_test=args.limit < 16,
@@ -373,6 +510,7 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
         trace.begin("stage_b")
         seq, video, audio = geometry(cond, ec, geom_args, device)
         plan = SparsePlan.from_sequence(seq, policy)
+        plan.audit_selection = args.audit_selection and plan.cfg.enabled
         first = cond["first_frame"].to(device)
         if first.shape != video[:, :1].shape:
             raise ValueError("First-frame latent shape mismatch")
@@ -392,6 +530,8 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
             if idx and geom_args.resolution == "720p":
                 torch.cuda.empty_cache()
             plan.step = cache.step = idx
+            plan.calls.clear()
+            plan.bounded_calls.clear()
             for m in ep:
                 m.step = idx
             s_t0 = time.perf_counter()
@@ -407,10 +547,35 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
                 metrics["activation_comm_ms"] = metrics["comm_ms"]
                 metrics["comm_ms"] += metrics["weight_gather_ms"]
             expected_calls = 2 if skip else 40
-            if metrics.get("attention_calls") != expected_calls or metrics.get("flash_calls") != expected_calls:
+            if (
+                metrics.get("attention_calls") != expected_calls
+                or metrics.get("flash_calls") != expected_calls
+            ):
                 raise RuntimeError(f"Unexpected attention call count on step {idx}: {metrics}")
+            expected_layers = [0, 39] if skip else list(range(40))
+            if [layer for layer, _ in plan.calls] != expected_layers:
+                raise RuntimeError("Unexpected attention layer order")
+            kinds = dict(Counter(kind for _, kind in plan.calls))
+            protected = [k for k, kind in plan.calls if kind == "dense_bf16"]
+            if kinds.get("dense_sage") and (skip or kinds["dense_sage"] != 36 or protected != [0, 1, 38, 39]):
+                raise RuntimeError("Sage reached an unapproved layer")
+            if (
+                not skip
+                and args.attn_backend == "sage"
+                and plan.cfg.enabled
+                and idx in args.dense_steps
+                and idx not in args.exact_steps
+            ):
+                if kinds != {"dense_sage": 36, "dense_bf16": 4}:
+                    raise RuntimeError("Incomplete Sage dense-layer coverage")
+            if len(plan.bounded_calls) != kinds.get("sparse_c1", 0):
+                raise RuntimeError("Missing sparse range check")
             rec = {
                 "step": idx,
+                "measured": idx >= args.probe_start,
+                "attention_kinds": kinds,
+                "protected_layers": protected,
+                "bounded_calls": plan.bounded_calls.copy(),
                 "elapsed_s": el,
                 "skipped": skip,
                 "sparse": bool(plan.is_sparse_step()),
@@ -435,7 +600,7 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
                 video_shift=ec.shift,
                 audio_shift=ec.audio_shift,
                 cache=cache,
-                limit=args.limit,
+                limit=stop,
             )
             torch.cuda.synchronize()
             denoise_s = time.perf_counter() - t0
@@ -444,15 +609,19 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
             _verify_all(
                 torch,
                 dist,
-                len(step_records) == args.limit and first_exact and finite_ok,
+                len(step_records) == stop and first_exact and finite_ok,
                 "Invalid final latents",
                 device,
             )
             video_cpu = video.detach().cpu()
             audio_cpu = audio.detach().cpu()
             h = hashlib.sha256()
-            for tensor in (video_cpu, audio_cpu):
-                h.update(tensor.contiguous().view(torch.uint8).numpy().tobytes())
+            components = {}
+            for label, tensor in (("video", video_cpu), ("audio", audio_cpu)):
+                payload = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+                h.update(payload)
+                components[label + "_sha256"] = hashlib.sha256(payload).hexdigest()
+                del payload
             latents_sha256 = h.hexdigest()
             digests = [None] * 4
             dist.all_gather_object(digests, latents_sha256)
@@ -464,19 +633,38 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
             net._sparse_plan = None
             cache.free()
 
+        selection = plan.measured_selection
+        layout = dict(
+            valid=plan.valid,
+            identity_blocks=plan.identity_blocks,
+            max_mandatory=plan.max_mandatory,
+            required=plan.required,
+            k_sel=plan.k_sel,
+        )
         video_r0 = video_cpu if rank == 0 else None
         audio_r0 = audio_cpu if rank == 0 else None
-        del video, audio, video_cpu, audio_cpu, first, seq, plan, cache
+        del video, audio, video_cpu, audio_cpu, first, seq
+        plan = cache = None
         _clean(torch, dist)
         trace.end()
         trace.idle()
         _check_swap("stage_b")
+        hot_after_b = trace.job["hot_idle"]["allocated"]
 
         if _fingerprint(net) != fp_load:
             raise RuntimeError("Resident DiT parameter pointers changed during Stage B")
 
         timings_payload = {
             "denoise_s": denoise_s,
+            "profile": args.profile,
+            "layout": layout,
+            "selection_audit": selection,
+            "finite": finite_ok,
+            "probe_start": args.probe_start,
+            "total_model_evaluations": stop,
+            "measured_indices": [x["step"] for x in step_records if x["measured"]],
+            "measured_forward_s": sum(x["elapsed_s"] for x in step_records if x["measured"]),
+            **components,
             "latents_sha256": latents_sha256,
             "first_frame_exact": first_exact,
             "steps": step_records,
@@ -500,55 +688,71 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
             frames, c_stats = decode_video_sp4(
                 video_r0, rank, device, root / "vae/Wan2.2_VAE.pth", tail_dup=tail_dup
             )
-            if rank == 0:
-                if args.replace_frame0 and spec["image"]:
-                    w, h_px = pipe.SIZES[geom_args.resolution][geom_args.aspect_ratio]
-                    src_img = pipe.load_image(spec["image"])
-                    anchor = np.asarray(
-                        pipe.resizecrop(src_img, h_px, w).resize((w, h_px), Image.Resampling.LANCZOS)
+            # Rank-zero postprocessing can fail after a successful collective decode.
+            # Publish failure before peers enter their next clean-up barrier.
+            decode_error = None
+            try:
+                if rank == 0:
+                    if args.replace_frame0 and spec["image"]:
+                        w, h_px = pipe.SIZES[geom_args.resolution][geom_args.aspect]
+                        src_img = pipe.load_image(spec["image"])
+                        anchor = np.asarray(
+                            pipe.resizecrop(src_img, h_px, w).resize((w, h_px), Image.Resampling.LANCZOS)
+                        )
+                        if anchor.shape != frames[0].shape:
+                            raise ValueError(
+                                f"Frame-0 anchor shape mismatch: {anchor.shape} vs {frames[0].shape}"
+                            )
+                        c_stats["vae_frame0_mae"] = float(
+                            np.abs(frames[0].astype(np.int16) - anchor.astype(np.int16)).mean()
+                        )
+                        frames[0] = anchor
+                        c_stats["rgb_anchor_sha256"] = hashlib.sha256(anchor.tobytes()).hexdigest()
+                        c_stats["frame0_replaced"] = True
+                    t_aud = time.perf_counter()
+                    decoder = SimpleNamespace(
+                        device=device,
+                        audio_vae=pipe.AudioVAE(
+                            root / "ear_vae", root / "base/audio_latent_stats.safetensors", device
+                        ),
                     )
-                    if anchor.shape != frames[0].shape:
-                        raise ValueError(f"Frame-0 anchor shape mismatch: {anchor.shape} vs {frames[0].shape}")
-                    c_stats["vae_frame0_mae"] = float(
-                        np.abs(frames[0].astype(np.int16) - anchor.astype(np.int16)).mean()
+                    audio_pcm = pipe.Magi2Pipeline._decode_audio(decoder, audio_r0)
+                    del decoder
+                    if not np.isfinite(audio_pcm).all():
+                        raise ValueError("Nonfinite decoded audio")
+                    if audio_pcm.ndim != 2 or audio_pcm.shape[1] != 2:
+                        raise ValueError(f"Expected stereo [S, 2] PCM, got {audio_pcm.shape}")
+                    samples = round(len(frames) * 44100 / geom_args.fps)
+                    audio_out = np.pad(
+                        audio_pcm[:samples],
+                        ((0, max(0, samples - len(audio_pcm))), (0, 0)),
                     )
-                    frames[0] = anchor
-                    c_stats["rgb_anchor_sha256"] = hashlib.sha256(anchor.tobytes()).hexdigest()
-                    c_stats["frame0_replaced"] = True
-                t_aud = time.perf_counter()
-                decoder = SimpleNamespace(
-                    device=device,
-                    audio_vae=pipe.AudioVAE(
-                        root / "ear_vae", root / "base/audio_latent_stats.safetensors", device
-                    ),
-                )
-                audio_pcm = pipe.Magi2Pipeline._decode_audio(decoder, audio_r0)
-                del decoder
-                if not np.isfinite(audio_pcm).all():
-                    raise ValueError("Nonfinite decoded audio")
-                if audio_pcm.ndim != 2 or audio_pcm.shape[1] != 2:
-                    raise ValueError(f"Expected stereo [S, 2] PCM, got {audio_pcm.shape}")
-                samples = round(len(frames) * 44100 / geom_args.fps)
-                audio_out = np.pad(
-                    audio_pcm[:samples],
-                    ((0, max(0, samples - len(audio_pcm))), (0, 0)),
-                )
-                c_stats["audio_s"] = round(time.perf_counter() - t_aud, 3)
-                c_stats["audio_samples_in"] = int(len(audio_pcm))
-                c_stats["samples"] = int(samples)
-                if args.limit < 16:
-                    c_stats["probe_only"] = True
-                else:
-                    out_mp4 = out_dir / "output.mp4"
-                    mux(frames, audio_out, geom_args.fps, out_mp4, loudnorm=args.loudnorm)
-                    c_stats["output_mp4"] = str(out_mp4)
-                    c_stats["output_sha256"] = hashlib.sha256(out_mp4.read_bytes()).hexdigest()
-                _save_json(out_dir / "stage_c.json", c_stats)
-                del frames, audio_pcm, audio_out
+                    c_stats["audio_s"] = round(time.perf_counter() - t_aud, 3)
+                    c_stats["audio_samples_in"] = int(len(audio_pcm))
+                    c_stats["samples"] = int(samples)
+                    if args.limit < 16:
+                        c_stats["probe_only"] = True
+                    else:
+                        out_mp4 = out_dir / "output.mp4"
+                        mux(frames, audio_out, geom_args.fps, out_mp4, loudnorm=args.loudnorm)
+                        c_stats["output_mp4"] = str(out_mp4)
+                        c_stats["output_sha256"] = hashlib.sha256(out_mp4.read_bytes()).hexdigest()
+                    _save_json(out_dir / "stage_c.json", c_stats)
+                    del frames, audio_pcm, audio_out
+            except Exception as exc:
+                decode_error = exc
+            try:
+                _verify_all(torch, dist, decode_error is None, "Rank zero failed to finalize Stage C", device)
+            except RuntimeError as exc:
+                if decode_error is not None:
+                    raise exc from decode_error
+                raise
             _clean(torch, dist)
             trace.end()
             trace.idle()
             _check_swap("stage_c")
+            growth = trace.job["hot_idle"]["allocated"] - hot_after_b
+            _verify_all(torch, dist, growth == 0, "Resident allocation drift after decode", device)
             if _fingerprint(net) != fp_load:
                 raise RuntimeError("Resident DiT parameter pointers changed during Stage C")
 

@@ -27,3 +27,15 @@ optional external post-processing), and public Log-SNR/secant caching
 research (independent implementation; no code copied from MAGI-licensed
 downstream repositories). See THIRD_PARTY_LICENSES.md for exact sources
 and licensing boundaries.
+
+
+SageAttention integration
+SageAttention team, SageAttention 2.2.0
+https://github.com/thu-ml/SageAttention
+Licensed under the Apache License, Version 2.0
+https://github.com/thu-ml/SageAttention/blob/main/LICENSE
+
+The v1.1 profile invokes the separately installed SageAttention CUDA API.
+The integration, LSE correction and protected C1 sparse kernel are original
+work by MAGI-2 GB10 Contributors. This distribution includes no SageAttention
+source tree, compiled extension, weights or media.

@@ -9,30 +9,15 @@ All v1.0 architectural milestones are implemented and verified on four GB10 node
 
 ---
 
-## Active — v1.1: Native 720p Attention & Lossless P0 Speedup (Target: `34m 15s → ~20–24 min`)
+## v1.1.0 candidate · full-speed review pending
 
-At native 720p (`199,509` tokens), attention accounts for **66.5%** of active step time (`104.9 s` mean, `152.8 s` on dense steps). v1.1 targets attention and remaining lossless MoE overhead **without breaking MAGI-2's learnable sinks or small-face detail**:
+The five-look, 199,509-token run finished in **30m 46s**, a **10.2%** reduction from v1.0. The original 20–24 minute estimate was missed. This candidate protects the leading identity references, runs corrected SageAttention in 36 layers at steps 2 and 3, uses C1 at 30% retention and permits three cache reuses. Steps 11 through 15 execute in full. See [measurements](BENCHMARKS.md) and [known limitations](ERROR_BUDGET.md).
 
-| Priority | Work Item | Verified Gate / Target | Status |
-|---|---|---|---|
-| **Stage 0 Gate** | Synthetic single-node SM121 microbenchmark of `sageattn_qk_int8_pv_fp8_cuda` (`per_warp`, `fp32+fp32`, `return_lse=True`) at full `S = 199,509` | **PASSED**: `smooth_k=False` achieved **`2.008×`** (`1.903 s/layer`, `76.12 s / 40 layers` vs `152.83 s` BF16; `cos = 0.9999935`, `SNR = 48.50 dB`, `lse max_abs = 0.02610`); `smooth_k=True` achieved **`1.999×`** (`lse max_abs = 0.01536`), `0` overflow, `0` swap | **Gate Passed** |
-| **P0 (Lossless)** | Raise `block_s: 100,000 → 200,000` in `p0_route_fused.py` (stops unpacking 1,024 experts twice/layer at 720p) + fused Triton `modality_rms_norm` + single-quant stacked `[shared_gate_up; modality_gate_up]` in `p0_kernels.py` | `-1.5 to -2.0 min` across all active steps; `block_s=200k` bit-exact, fused shared+modality `cos >= 0.9999` | In progress |
-| **P1 (Dense Attn)** | Integrate `SageAttention2` (`return_lse=True` + `.contiguous()` Ulysses wrapper + exact BF16 overwrite on the `2,093` audio/text rows) on dense steps | `-4.5 to -6.0 min` at 720p; 5 s paired gate (SFace drop `<= 0.01`, eye/teeth sharpness `[0.92, 1.08]`) | In progress |
-| **P2 (Sparse Attn)** | Upgrade `sparse_attn_sm121.py` Triton kernel to `INT8-QK` (+ optional block-transposed `FP8 E4M3 PV`) within SM121's `<99 KiB` shared-memory budget (`num_stages=3`) while preserving exact multimodal masks and native sinks | `-2.0 to -3.1 min` at 720p; `cos >= 0.9992` vs BF16 sparse on identical mask | In progress |
-| **P3 (Quality-First Policy)** | **100% mandatory protection for identity reference blocks** (`~130` blocks, ~`+0 s` cost; vs full `--protect-all-refs`), and **protect all 5 tail steps `11–15`** by replacing `[6, 8, 10, 12]` with either 3 skips `[6, 8, 10]` or early-shifted `[4, 6, 8, 10]` (defaulting to conservative 3 skips `[6, 8, 10]` if `idx=4` shows any perceptual regression) | Eliminate late-step small-face softening while staying in `~20–24 min` total | In progress |
+The five-second dense-schedule reduction regressed Cobalt p10 and the Magenta mouth metric. The full-length runs rejected all-reference protection, 24% retention and a fourth early skip. No new reference assets are part of the release profile.
 
----
+## v1.2 research target · 25–27 minutes
 
-## Planned — v1.2: Tail-Step Sampling Quality & Higher-Resolution Cascades
-
-Because MAGI-2 uses `video_shift = 7.0`, the 16-step shifted-Euler schedule is heavily front-loaded: step 13 covers `11.8%` (`0.618 → 0.500`), step 14 covers `18.2%` (`0.500 → 0.318`), and **the final step 15 jumps `31.8%` (`0.318 → 0.000`) in a single first-order Euler step**, amplifying $O(h^2)$ truncation error right when eyes, lips, eyelashes, and fine fabrics crystallize.
-
-1. **Zero-Cost 2nd-Order Tail Integrator (`+0 s`)**: Apply non-uniform Adams-Bashforth 2 / DPM-Solver++ 2M multi-step integration on tail steps `13–15` using already-computed velocity fields $(v_{i-1}, v_i)$—zero extra DiT forward passes.
-2. **17-Step Tail Split (`+1.3–1.8 min` post-v1.1)**: Split the final `0.318 → 0.000` jump at `t = 0.16`, halving maximum step size and cutting local truncation error by `4×`.
-3. **Shift Re-Allocation Study**: Compare `video_shift = 5.5–6.0` vs `7.0` at 720p so early near-zero-delta steps donate budget to late high-frequency detail while keeping step 15 exact BF16 dense.
-4. **Temporally Consistent 540p → 720p / 1080p 4-Step Refinement**: Evaluate progressive refinement strictly behind temporal `x-t` shimmer gates and blind A/B review against native 720p.
-
----
+The next iteration targets 25–27 minutes for the same native benchmark. This is a goal. Candidates for separate experiments are router fusion, alternative sparse kernels, local Chrome face protection and an isolated final-step precision test. Compare each change on matched inputs with independent audio, motion, face and memory checks before combining them. All remain outside v1.1.0.
 
 ## Explicit NO-GO & Freeze List (Ruled Out by Live Measurement / Source Audit)
 

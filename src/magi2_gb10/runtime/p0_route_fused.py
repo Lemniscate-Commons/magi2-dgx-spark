@@ -150,7 +150,7 @@ def routing(
     profile=None,
     block_s=None,
     cap=65536,
-    schedule="k32",
+    schedule="k32wide",
     reuse_heads=False,
 ):
     """Reuse one group's weights for all microbatches. Bound the sorted output by block_s."""
@@ -163,8 +163,8 @@ def routing(
         and m.top_k == 8
     )
     assert S > 0 and x.stride(-1) == 1 and cap > 0
-    block_s = block_s or (S if S <= 131072 else 100000)
-    assert 0 < block_s <= 131072
+    block_s = block_s or min(S, 200000)
+    assert 0 < block_s <= 200000
     if schedule not in ("initial", "k32", "k32wide"):
         raise ValueError("Bad tile schedule")
     fast = schedule != "initial"

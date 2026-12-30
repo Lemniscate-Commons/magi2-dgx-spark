@@ -1,4 +1,15 @@
-# Architecture (`magi2-4xgb10` v1.0)
+# MAGI-2 four-node architecture
+
+## v1.1 policy in the unified runner
+
+One NCCL group executes all stages. Dense shards still use synchronous flat gathers. `--profile v1.0` selects the historical route and normalization code. The v1.1 path sets `k32wide`, a maximum routing slice of 200,000 rows and paired MXFP8 projections. The 199,512 padded rows fit one expert pass.
+
+`mask_layout.py` constructs little-endian protection bits on the CPU. `SparsePlan` expands those same bits on the accelerator. For video queries, the union of the first two portrait spans is mandatory. Later references own at least 12 distinct blocks each when available. The selector then reserves up to 32 additional unprotected reference blocks. Shared edge blocks count once toward quotas and still protect both references for self-attention. The benchmark needs at most 526 of its 935 selected blocks. Requests without reference images use the ordinary local and first-frame rules.
+
+SageAttention runs on dense interior layers only. On sparse steps the C1 kernel centres each 64-key block separately, restoring each block's mean term before softmax. A conservative exponent bound controls dispatch to online softmax. The kernel always replaces audio/text query rows with a BF16 dense computation. The 16-step run permits isolated residual reuse at 6, 8 and 10. See [the error budget](ERROR_BUDGET.md).
+
+## Historical v1.0 implementation
+
 
 ## 1. Hardware Constraints & Why Single-Process Resident Execution Matters
 
@@ -80,7 +91,7 @@ At `199,509` tokens (720p 15 s), full FlashAttention accounts for `152.8 s/step`
 
 ### FP8 Log-SNR Secant `MagCache` (`runtime/magcache.py`, `runtime/snapshot.py`, `runtime/flow.py`)
 Independent Apache-2.0 implementation of residual step caching with multimodal safety firewalls:
-- **Layer-0 probe gating**: On candidate skip steps (default `[6, 8, 10, 12]`), all 4 ranks evaluate `pre_adapter + Layer 0`, accumulate per-modality squared norms globally via `dist.all_reduce(stats)`, compute `budget = max(rel, video_err, audio_err)` locally, verify unanimous rank agreement via a second `dist.all_reduce(flag)`, and skip layers `1..38` only when below `thresh` (`0.11`). Skipped steps still execute Layer 39 + `post_adapter` (`6.35 s` vs `117.39 s` at 720p).
+- **Layer-0 probe gating**: On candidate skip steps (v1.0 default `[6, 8, 10, 12]`), all 4 ranks evaluate `pre_adapter + Layer 0`, accumulate per-modality squared norms globally via `dist.all_reduce(stats)`, compute `budget = max(rel, video_err, audio_err)` locally, verify unanimous rank agreement via a second `dist.all_reduce(flag)`, and skip layers `1..38` only when below `thresh` (`0.11`). Skipped steps still execute Layer 39 + `post_adapter` (`6.35 s` vs `117.39 s` at 720p).
 - **Hard firewalls**: Early/late steps `[0, 1, 2, 3, 14, 15]` are never skipped; `max_consec = 1` forbids consecutive skips.
 - **FP8 block-scaled residual snapshots (`snapshot.py`)**: Video velocity residuals are stored in FP8 E4M3 with 128-element FP32 block scales while audio/text tails stay in BF16—saving **`3.32 GiB/rank`** at 720p vs three full BF16 snapshots.
 - **Log-SNR secant extrapolation**: Extrapolates skipped **generated video rows** along `log((1 - t) / t)` (`alpha = 0.80`, ratio cap `2.0`), while held first-frame anchor, reference, audio, and text rows use scalar scaling without secant extrapolation, paired with a `0.70` video-only secant correction on the first active step after a skip.

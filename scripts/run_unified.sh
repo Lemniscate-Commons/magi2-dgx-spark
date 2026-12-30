@@ -9,7 +9,7 @@ aspect=""
 resolution=""
 seconds=""
 fps=""
-keep_frac="0.30"
+keep_frac=""
 cache_thresh="0.11"
 dry_run=0
 extra=()
@@ -40,11 +40,10 @@ args=(
     --run-dir "$run_dir"
     --shard-dense
     --split-dtype bf16
-    --keep-frac "$keep_frac"
-    --dense-steps 0 1 2 3 15
-    --cache-steps 6 8 10 12
     --cache-thresh "$cache_thresh"
 )
+# Resolve policy defaults once in the Python CLI, including the v1.0 fallback.
+[[ -n $keep_frac ]] && args+=(--keep-frac "$keep_frac")
 # Only forward explicit CLI overrides so JSON config values are preserved by default.
 [[ -n $resolution ]] && args+=(--resolution "$resolution")
 [[ -n $aspect ]] && args+=(--aspect "$aspect")

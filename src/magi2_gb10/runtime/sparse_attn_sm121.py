@@ -1,26 +1,14 @@
-"""Multimodal-Protected Block-Sparse FlashAttention for MAGI-2 on Blackwell SM121.
+# SPDX-License-Identifier: Apache-2.0
+"""Shared per-head multimodal selector, BF16 fallback, and optional C1 / Sage execution.
 
-Design:
-- Steps in `dense_steps` (default {0, 1}) use exact dense FlashAttention to lock global
-  composition, multi-shot choreography, facial identity, and audio beat structure.
-- On sparse steps, every Audio and Text query row runs 100% EXACT dense FlashAttention
-  (<2% of sequence rows) while generated Video and Reference queries run a branchless,
-  per-Q-head (H=16) BF16 Triton Block-Sparse FlashAttention kernel with fused MAGI-2
-  attention-sink rescaling (natural-log LSE via base-2 exp2/log2).
-- Mandatory protected KV blocks (never dropped):
-  * 100% of Audio KV blocks
-  * 100% of Text KV blocks
-  * 100% of First-frame (I2V anchor) KV blocks
-  * Local temporal window [t - local_frames, t + local_frames] for every video query
-  * Self-reference blocks for every reference query
-  * Final partial tail KV block
-  * Guaranteed minimum top-scoring reference-image KV blocks per Q-head
+Audio and text query rows always use exact BF16 attention. Video and reference
+rows can still influence audio and text in subsequent layers.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from magi2_gb10.runtime.mask_layout import BM, BN, MaskLayout, SparseConfig
 from itertools import pairwise
 from typing import Optional
 
@@ -29,8 +17,6 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-BM = 128
-BN = 64
 LOG2E = 1.4426950408889634
 LN2 = 0.6931471805599453
 
@@ -126,148 +112,30 @@ def _sink_scale_kernel(Y, L, S, H: tl.constexpr, D: tl.constexpr, STRIDE: tl.con
     tl.store(ptr, tl.load(ptr).to(tl.float32) * w)
 
 
-@dataclass
-class SparseConfig:
-    enabled: bool = True
-    keep_frac: float = 0.25
-    dense_steps: tuple[int, ...] = (0, 1)
-    local_frames: int = 1
-    ref_min_blocks: int = 128
-    min_tokens: int = 16384
-    protect_all_refs: bool = False
+class SparsePlan(MaskLayout):
+    """Upload the packed, independently CPU-testable policy once per sequence."""
 
-
-class SparsePlan:
-    """Precomputed static multimodal block mask for a single MAGI-2 request sequence."""
-
-    def __init__(
-        self,
-        *,
-        valid: int,
-        video_tokens: int,
-        audio_tokens: int,
-        text_tokens: int,
-        frame_tokens: int,
-        num_frames: int,
-        ref_spans: list[tuple[int, int]],
-        cfg: SparseConfig,
-        device: torch.device,
-    ) -> None:
-        if not (
-            0 < cfg.keep_frac <= 1 and cfg.local_frames >= 0 and cfg.ref_min_blocks >= 0
-        ):
-            raise ValueError("Invalid sparse configuration")
-        if (
-            valid < 1
-            or min(video_tokens, audio_tokens, text_tokens) < 0
-            or frame_tokens * num_frames != video_tokens
-        ):
-            raise ValueError("Invalid sequence geometry")
-        cursor = video_tokens + audio_tokens + text_tokens
-        for lo, hi in ref_spans:
-            if lo != cursor or hi <= lo or hi > valid:
-                raise ValueError("Reference spans must partition the suffix")
-            cursor = hi
-        if cursor != valid:
-            raise ValueError("Unaccounted rows")
-        self.ref_spans = tuple(ref_spans)
-        self.frame_tokens = frame_tokens
-        self.valid = valid
-        self.V = video_tokens
-        self.A = audio_tokens
-        self.L = text_tokens
-        self.at_start = video_tokens
-        self.at_end = video_tokens + audio_tokens + text_tokens
-        self.cfg = cfg
-
-        self.nbM = (valid + BM - 1) // BM
-        self.nbN = (valid + BN - 1) // BN
-        self.padM = self.nbM * BM - valid
-        self.padN = self.nbN * BN - valid
-
-        # Q-blocks strictly inside [at_start, at_end) are skipped by Triton and filled by dense FA.
-        self.at_m_lo = (self.at_start + BM - 1) // BM
-        self.at_m_hi = self.at_end // BM
-
-        # Build static mandatory KV mask [nbM, nbN]
-        mand = torch.zeros((self.nbM, self.nbN), dtype=torch.bool, device=device)
-
-        # 1. Always protect Audio + Text KV blocks
-        if self.at_end > self.at_start:
-            k_at_lo = self.at_start // BN
-            k_at_hi = (self.at_end + BN - 1) // BN
-            mand[:, k_at_lo:k_at_hi] = True
-
-        # 2. Always protect first latent frame (I2V anchor)
-        if frame_tokens > 0 and video_tokens > 0:
-            k_f0_hi = (min(frame_tokens, video_tokens) + BN - 1) // BN
-            mand[:, :k_f0_hi] = True
-
-        # 3. Always protect final tail KV block
-        mand[:, self.nbN - 1] = True
-
-        # 4. Local temporal window [t - local_frames, t + local_frames] for video queries
-        if frame_tokens > 0 and video_tokens > 0:
-            m_vid_hi = (video_tokens + BM - 1) // BM
-            for m in range(m_vid_hi):
-                r0 = m * BM
-                r1 = min(video_tokens - 1, (m + 1) * BM - 1)
-                t0 = max(0, r0 // frame_tokens - cfg.local_frames)
-                t1 = min(num_frames - 1, r1 // frame_tokens + cfg.local_frames)
-                k0 = (t0 * frame_tokens) // BN
-                k1 = (min(video_tokens, (t1 + 1) * frame_tokens) + BN - 1) // BN
-                mand[m, k0:k1] = True
-
-        # 5. Reference spans: self-ref always protected; optionally all refs protected
-        ref_cols = torch.zeros(self.nbN, dtype=torch.bool, device=device)
-        for rs, re in ref_spans:
-            if re <= rs:
-                continue
-            kr0 = rs // BN
-            kr1 = (re + BN - 1) // BN
-            ref_cols[kr0:kr1] = True
-            if cfg.protect_all_refs:
-                mand[:, kr0:kr1] = True
-            else:
-                mr0 = rs // BM
-                mr1 = (re + BM - 1) // BM
-                mand[mr0:mr1, kr0:kr1] = True
-
-        self.mandatory_mask = mand  # [nbM, nbN]
-        self.ref_col_indices = ref_cols.nonzero(
-            as_tuple=False
-        ).flatten()  # [N_ref_blks]
-        self.max_mandatory = int(mand.sum(dim=1).max().item())
-
-        # Reserve enough room for the quota even on short clips. Mandatory
-        # ref blocks count towards the quota, so a row cannot starve its own image.
-        self.ref_quota = (
-            0
-            if cfg.protect_all_refs
-            else min(cfg.ref_min_blocks, self.ref_col_indices.numel())
+    def __init__(self, *, device, **geometry):
+        super().__init__(**geometry)
+        buf = self.packed()
+        storage = torch.frombuffer(buf, dtype=torch.uint8).view(self.nbM, -1).to(device)
+        lanes = torch.arange(8, device=device, dtype=torch.uint8)
+        bits = (storage[:, :, None] >> lanes) & 1
+        self.mandatory_mask = bits.flatten(1)[:, : self.nbN].bool().contiguous()
+        self.ref_col_indices = torch.arange(
+            self.nbN - self.ref_count, self.nbN, device=device, dtype=torch.long
         )
-        extra = (self.ref_quota - mand[:, ref_cols].sum(1)).clamp_min(0)
-        minimum = int((mand.sum(1) + extra).max().item())
-        self.k_sel = min(
-            self.nbN,
-            max(minimum, self.max_mandatory + 32, round(self.nbN * cfg.keep_frac)),
-        )
+        self.ref_floor = torch.tensor(self.floors, device=device, dtype=torch.long)
+        self.cnt_1d = torch.full((self.nbM,), self.k_sel, device=device, dtype=torch.int32)
+        self.cnt_1d[self.at_m_lo : self.at_m_hi] = 0
+        self.step = self.layer_index = 0
+        self.calls = []
+        self.bounded_calls = []
+        self.audit_selection = False
+        self.measured_selection = None
 
-        # Precompute CNT template [nbM] (0 for pure Audio+Text blocks, k_sel elsewhere)
-        cnt_1d = torch.full((self.nbM,), self.k_sel, dtype=torch.int32, device=device)
-        if self.at_m_hi > self.at_m_lo:
-            cnt_1d[self.at_m_lo : self.at_m_hi] = 0
-        self.cnt_1d = cnt_1d
-        self.step = 0
-
-    def is_sparse_step(self) -> bool:
-        if not self.cfg.enabled:
-            return False
-        if self.valid < self.cfg.min_tokens:
-            return False
-        if self.step in self.cfg.dense_steps:
-            return False
-        return self.k_sel < self.nbN
+    def kind(self):
+        return self.cfg.route(self.step, self.layer_index, self.is_sparse_step())
 
     @classmethod
     def from_sequence(cls, seq, cfg: SparseConfig) -> "SparsePlan":
@@ -378,19 +246,30 @@ def _select_blocks(
     scores.masked_fill_(plan.mandatory_mask.unsqueeze(0), math.inf)
 
     # Include the top quota (including mandatory references) per head and row.
-    if plan.ref_quota > 0:
+    old_rows = 0
+    if plan.video_dynamic and plan.ref_col_indices.numel():
+        old_rows = plan.video_m
+        video = scores[:, :old_rows]
+        for _, start, end, floor in plan.quota_groups:
+            sub = video[:, :, start:end]
+            selected = sub.topk(floor, dim=-1, sorted=False).indices
+            sub.scatter_(2, selected, math.inf)
+        refs = video.index_select(2, plan.ref_col_indices)
+        refs.masked_fill_(refs.isposinf(), -math.inf)
+        n = min(refs.shape[-1], plan.video_dynamic)
+        dyn = refs.topk(n, dim=-1, sorted=False).indices
+        video.scatter_(2, plan.ref_col_indices[dyn], math.inf)
+        del dyn, refs, video
+    if plan.ref_quota > 0 and old_rows < plan.nbM:
+        legacy = scores[:, old_rows:]
         ref_cols = plan.ref_col_indices
-        ref_scores = scores.index_select(2, ref_cols)  # [H, nbM, N_ref]
+        ref_scores = legacy.index_select(2, ref_cols)  # [H, nbM, N_ref]
         top_ref_local = ref_scores.topk(plan.ref_quota, dim=-1, sorted=False).indices
         top_ref_global = ref_cols[top_ref_local]
-        scores.scatter_(2, top_ref_global, math.inf)
+        legacy.scatter_(2, top_ref_global, math.inf)
         del ref_scores, top_ref_local, top_ref_global
 
-    idx = (
-        scores.topk(plan.k_sel, dim=-1, sorted=False)
-        .indices.to(torch.int32)
-        .contiguous()
-    )
+    idx = scores.topk(plan.k_sel, dim=-1, sorted=False).indices.to(torch.int32).contiguous()
     del scores
     return idx
 
@@ -425,10 +304,41 @@ def sparse_attention_with_sinks(
     if scale is None:
         scale = D**-0.5
 
-    if plan is None or not plan.is_sparse_step():
+    kind = "dense_bf16" if plan is None else plan.kind()
+    if plan is not None:
+        plan.calls.append((plan.layer_index, kind))
+    if kind == "dense_bf16":
         return dense_attention_with_sinks(q, k, v, sinks, scale)
+    if kind == "dense_sage":
+        from magi2_gb10.runtime.attn_v11 import dense_sage
 
-    idx = _select_blocks(q, k, plan)  # [H, nbM, k_sel]
+        return dense_sage(q, k, v, sinks, plan, scale)
+    idx = _select_blocks(q, k, plan)
+    if plan.audit_selection and plan.layer_index == 2 and plan.measured_selection is None:
+        from magi2_gb10.runtime.reference_audit import verify
+        import time
+
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        result = verify(plan, idx)
+        torch.cuda.synchronize()
+        plan.measured_selection = dict(
+            step=plan.step,
+            layer=plan.layer_index,
+            sec=time.perf_counter() - t0,
+            **result,
+        )
+    if kind != "sparse_bf16":
+        from magi2_gb10.runtime.quant_sparse import quant_sparse
+
+        return quant_sparse(q, k, v, sinks, plan, scale, idx)
+    return bf16_bsa(q, k, v, sinks, plan, scale, idx)
+
+
+def bf16_bsa(q, k, v, sinks, plan, scale, idx):
+    S, H, D = q.shape
+    G = k.shape[1]
+    assert idx.shape == (H, plan.nbM, plan.k_sel)  # [H, nbM, k_sel]
     cnt = plan.cnt_1d.unsqueeze(0).expand(H, -1).contiguous()  # [H, nbM]
 
     # Only K, V (2 heads, ~57 MB each) need 0..63 tail zero-padding for branchless interior loads; Q is zero-copy!
@@ -470,8 +380,6 @@ def sparse_attention_with_sinks(
     # Exact 100% DENSE FlashAttention for every Audio + Text query row!
     if plan.at_end > plan.at_start:
         q_at = q[plan.at_start : plan.at_end].contiguous()
-        out[plan.at_start : plan.at_end] = dense_attention_with_sinks(
-            q_at, k, v, sinks, scale
-        )
+        out[plan.at_start : plan.at_end] = dense_attention_with_sinks(q_at, k, v, sinks, scale)
 
     return out

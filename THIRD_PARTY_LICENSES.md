@@ -26,7 +26,7 @@ All software dependencies and auxiliary codecs below are obtained separately by 
 | **Wan2.2 VAE** | [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) & [Wan-Video/Wan2.2](https://github.com/Wan-Video/Wan2.2) (`vae2_2.py`, Copyright 2024–2025 Alibaba Wan Team Authors; Modifications Copyright 2025–2026 SandAI) | Apache-2.0 |
 | **EAR-VAE** | [Eps-Acoustic-Revolution-Lab/EAR_VAE](https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE), stereo audio codec | Apache-2.0 |
 | **Comfy Kitchen** | [Comfy-Org/comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen), SM121 MXFP8 / CUDA ops | Apache-2.0 |
-| **SageAttention** | [thu-ml/SageAttention](https://github.com/thu-ml/SageAttention), optional SM121 INT8-QK / FP8-PV attention (v1.1 roadmap) | Apache-2.0 |
+| **SageAttention** | [thu-ml/SageAttention](https://github.com/thu-ml/SageAttention), SageAttention team, version 2.2.0, dense interiors of v1.1 steps 2 and 3 | [Apache-2.0](https://github.com/thu-ml/SageAttention/blob/main/LICENSE) |
 | **FlashInfer** | [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer), optional grouped FP4 benchmarks | Apache-2.0 |
 | **PyTorch & Triton** | [pytorch/pytorch](https://github.com/pytorch/pytorch) & [triton-lang/triton](https://github.com/triton-lang/triton) | BSD-3-Clause / MIT |
 | **Transformers & FFmpeg** | [huggingface/transformers](https://github.com/huggingface/transformers) & [FFmpeg](https://ffmpeg.org/) | Apache-2.0 / build-specific LGPL or GPL |
@@ -35,6 +35,8 @@ All software dependencies and auxiliary codecs below are obtained separately by 
 Review NVIDIA CUDA and NCCL license terms in your installed driver/runtime environment before redistributing container images.
 
 ## 3. Research Acknowledgments & Adaptation Provenance
+
+The v1.1 dense adapter calls the public `sageattn_qk_int8_pv_fp8_cuda` API from a separately installed SageAttention build. The runtime performs its own sign-Hadamard transform, natural-log correction, sink scaling and BF16 audio/text overwrite. The protected sparse kernel was implemented independently in Triton. The v1.0 profile does not import the SageAttention CUDA API. See [NOTICE](NOTICE) for attribution and [LICENSE](LICENSE) for the Apache License 2.0 text.
 
 - **Wan2.2 VAE SP-4 adaptation (`stage_c_sp4_decode.py`)**: Adapts the Apache-2.0 `Decoder3d` temporal-cache forward loop from `Wan2.2` (`vae2_2.py`, Alibaba Wan Team Authors / SandAI Apache-2.0 modifications) and its published 48-channel latent statistics for 4-node spatial halo strip decoding.
 - **[Four Over Six](https://arxiv.org/abs/2512.02010)** motivates dual-divisor (`4` vs `6`) NVFP4 block scaling selection in `quant/packing.py`.

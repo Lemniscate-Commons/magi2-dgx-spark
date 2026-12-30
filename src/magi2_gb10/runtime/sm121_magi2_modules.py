@@ -227,6 +227,7 @@ class EP(mag.MultiHeadMoE):
         if self.backend == "w4a16" and getattr(self, "fused", False):
             from magi2_gb10.runtime import p0_route_fused
 
+            legacy = getattr(self, "legacy", True)
             out = p0_route_fused.routing(
                 self,
                 heads,
@@ -234,6 +235,8 @@ class EP(mag.MultiHeadMoE):
                 self.indirect,
                 getattr(self, "breakdown", None),
                 reuse_heads=True,
+                block_s=(100000 if len(heads) > 131072 else len(heads)) if legacy else None,
+                schedule="k32" if legacy else "k32wide",
             )
             return parallel.head_to_seq(out).reshape(len(x), -1)
 
@@ -340,6 +343,7 @@ def build(
         raise ValueError(set(idx) ^ set(model.state_dict()))
 
     for i, l in enumerate(model.block.layers):
+        l.attention.layer_index = i
         l.forward = p0.layer.__get__(l)
         l.mlp.forward = (p0.moe if hasattr(l.mlp, "moe_mlp") else p0.dense).__get__(
             l.mlp

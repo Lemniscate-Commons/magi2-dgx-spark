@@ -1,6 +1,31 @@
 # 4-Tier Equivalence Ledger, Perceptual QA & Troubleshooting
 
-## 1. 4-Tier Equivalence & Error-Budget Ledger
+## v1.1 candidate review
+
+Full-speed human approval remains open. The five-second candidate passed matched tests with uncached, three-skip and four-skip controls. The 15-second integration exposed additional pose and occlusion drift. The following scores use the original reference portrait and decoded RGB frames before interpolation or encoding. Missing detections are excluded. Each shot window stays fixed in time.
+
+| Look | Median v1.0 → v1.1 | p10 v1.0 → v1.1 | Eye ratio | Mouth ratio |
+|---|---:|---:|---:|---:|
+| Cobalt | .5541 → .5404 | .3123 → .2976 | 1.000 | 1.009 |
+| Magenta | .6187 → .6067 | .2073 → .3094 | .979 | .997 |
+| Chrome | .5518 → .5287 | .2849 → .2172 | 1.027 | .935 |
+| White | .7379 → .7317 | .4396 → .4264 | .997 | .992 |
+| Laser | .6818 → .6910 | .5580 → .5667 | 1.003 | .999 |
+
+The five-second limits were 0.01 median loss and 0.02 p10 loss per look, with eye and mouth Laplacian ratios between 0.92 and 1.08. Applying the same check to the full-length film flags Cobalt and Magenta median loss, plus Chrome median and p10 loss. Inspect hair across the face during the Magenta turn at 4.40 s and the mirror occluding the Chrome profile at 6.72 s. The same 17 small Chrome faces fell from .5490 to .4948 in median similarity. Full-frame scores do not isolate occlusion from facial changes.
+
+The original stereo PCM cosine was 0.99805. Above 4 kHz the log-mel absolute difference averaged 0.268 dB, with amplitude ratio 1.0313. Onset F1 was 0.9767, with a largest matched offset of 10 ms. Peak-motion frames at all four cuts were unchanged. The candidate retains vocal-like sounds and energy after the requested 14.5 s silence point.
+
+SageAttention uses centred keys, a fixed orthogonal mix and a restored natural-log LSE. C1 rounds QK to INT8 and leaves the probability-value product in BF16. Both recompute audio/text queries in BF16. These operations remain approximate for video, and later layers can affect audio. The exact first-frame claim refers to the held latent and the replaced RGB frame before lossy H.264 encoding.
+
+### Recovery and diagnostics
+
+- Use `--profile v1.0` to restore the legacy BF16 attention, normalization path, expert batching and cache schedule. To force dense BF16 with cache off, use `--no-sparse --cache-steps`.
+- Run `--dry-run` to inspect the resolved profile. A diagnostic `--probe-start 2 --limit 2 --decode-probe` executes real steps 0 and 1 first and measures steps 2 and 3. There are four model evaluations, each recorded separately. The probe does not produce a finished film.
+- On the v1.0.1 tag, Stage C can raise an attribute error in the RGB first-frame branch after a successful denoising pass. For that tag the clean-clone diagnostic used `--no-replace-frame0`. The v1.1 candidate uses the correct aspect field and checks peer status before the next barrier.
+- Check all rank receipts for finite latents, identical separate audio and video hashes, zero new swap-out pages and zero change between the two post-cleanup idle allocations. A numerical check alone cannot sign off the film.
+
+## 1. Historical v1.0 4-Tier Equivalence & Error-Budget Ledger
 
 Running a 482B joint video-audio DiT on 512 GB total UMA requires combining memory engineering with bounded compute approximations. To prevent misleading "lossless" claims and prevent compounding errors across layers and denoising steps, every module in `magi2-4xgb10` is explicitly classified into one of four tiers:
 

@@ -1,4 +1,4 @@
-# 在四台 NVIDIA GB10 上运行 MAGI-2（`magi2-4xgb10` v1.0）
+# 在四台 NVIDIA GB10 上运行 MAGI-2（`magi2-4xgb10` v1.1.0）
 
 [English](README.md) · 简体中文
 
@@ -7,6 +7,14 @@
 在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻、四机 0 新增换出页、0 字节显存泄漏**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p（`720 × 1280`）与 540p（`512 × 896`）15 秒多镜头长片**稳定生成。
 
 > **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
+## v1.1.0 候选版
+
+四台 GB10 的五造型 720p 基准从 34 分 15 秒缩短到 **30 分 46 秒**（1,845.60 秒），用时减少 **10.2%**。单机系统内存峰值 99.24 GiB。四机均无新增换出，去噪和解码后两次热空闲采样的 CUDA 已分配内存相差 0 字节。长片数据来自实测集成版本，提交树另做短片烟测。插帧和响度处理另计。
+
+默认将前两张参考图视为身份肖像。请把身份图放在前面，若参考图用途不同，可用 `--no-protect-id-refs` 关闭。第 0、1、15 步全层使用稠密 BF16，第 2、3 步的中间 36 层调用 SageAttention 2.2.0。其余实算步使用保留 30% 块的稀疏注意力，QK 用 INT8，PV 用 BF16。只允许第 6、8、10 步复用缓存。
+
+**待全速人工审片。** 银色镜面一段可能遮住眼睛，洋红转身时头发可能扫过脸。详见[逐镜对照](docs/BENCHMARKS.md)和[质量限制](docs/ERROR_BUDGET.md)。加 `--profile v1.0` 可恢复旧版 BF16 注意力、原有路由配置和四个缓存位置，无需 SageAttention。
 
 ## v1.0 核心实测成绩（4× GB10 · 15 秒 @ 12.5 fps · 16 步）
 
@@ -55,7 +63,7 @@ flowchart TB
 3. **Stage B（540p `~13.4 min` / 720p `~32.0 min`）**：16 步去噪（`FlatShards` + 融合 W4A16 MoE + 多模态块稀疏注意力 + Fused mHC + FP8 Log-SNR `MagCache`）。
 4. **Stage C（540p `~39.3 s` / 720p `~67.7 s`）**：四机 SP-4 FP32 Wan2.2 VAE 分条解码 + rank 0 EAR-VAE 音频解码与 FFmpeg 封装，结束后精确回落 `69.27 GiB`（`0 B` 泄漏）。
 
-## 硬件与规格支持矩阵
+## v1.0 硬件与规格支持矩阵
 
 | 场景（4× GB10，每机 128 GB UMA） | 有效 Token | 状态 | 实测整机峰值 / 最低余量 | 说明 |
 |---|---:|---|---|---|
@@ -85,6 +93,8 @@ bash scripts/setup_upstream.sh --instructions
 
 ```bash
 bash scripts/setup_env.sh
+# 在所有节点安装与 SM121 及本机 CUDA 兼容的 SageAttention 2.2.0，旧版档可跳过。
+.venv/bin/python -m pip install -e ".[sage]"
 source scripts/env.sh
 "$MAGI2_PYTHON" scripts/deps.py
 PYTHONPATH=src "$MAGI2_PYTHON" -m unittest -v tests/test_portable.py
@@ -108,7 +118,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET/IB 通信
 ```
 
-### 4. 启动 v1.0 单进程常驻原生 720p（或 540p）推理
+### 4. 启动 v1.1 单进程常驻原生 720p（或 540p）推理
 
 在 rank 0 准备自备首帧图片（如 `inputs/sample-portrait.png`），四台主机同时运行：
 
@@ -122,7 +132,7 @@ bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --s
     --image inputs/sample-portrait.png
 
 # 四机 540p 15 秒实跑（约 15 分 07 秒）：
-bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
+bash scripts/run_unified.sh --run-id demo540 --profile v1.0 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
     --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 
@@ -131,9 +141,9 @@ bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --s
 ## 文档导航
 
 - [架构说明 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — 四机分摊 `FlatShards`、流式 Qwen TP-4、多模态块稀疏 Triton 注意力、融合 W4A16 MoE、`MagCache`、SP-4 VAE 与 CX7 无交换机环路。
-- [实测数据 (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — v0 与 v1.0 全部 540p/720p 计时、每卡权重明细、Layer-02 精度核验、缓存标定与热空闲常驻数据。
+- [实测数据 (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — v1.1 候选与历史版本 540p/720p 计时、每卡权重明细、Layer-02 精度核验、缓存标定与热空闲常驻数据。
 - [误差账本与排障手册 (`docs/ERROR_BUDGET.md`)](docs/ERROR_BUDGET.md) — 四档等价性/损耗分级、防误差滚雪球防火墙、观感质检门禁与集群常见故障排查。
-- [路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md) — 正在推进的 v1.1（SageAttention2 SM121 单机门禁已实测 `2.008×` / `48.50 dB` + 无损 P0 清理，目标原生 720p `~20–24 min`）与 v1.2 尾步二阶采样/1080p 精修。
+- [路线图](docs/ROADMAP.md) — v1.1 实测与 v1.2 的 25–27 分钟研究目标。
 
 ## 署名与许可
 

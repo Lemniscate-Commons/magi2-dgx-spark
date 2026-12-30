@@ -18,6 +18,7 @@ from unittest.mock import patch
 from magi2_gb10.quant import stage
 from magi2_gb10.quant.manifest import PINS, sha
 from magi2_gb10.runtime import unified_resident
+from magi2_gb10.runtime.mask_layout import MaskLayout, SparseConfig
 
 REPO = Path(__file__).resolve().parents[1]
 BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__package__", "__doc__", "__spec__"}
@@ -173,7 +174,9 @@ def _collect_undefined_names(path: Path) -> list[tuple[int, str]]:
                 cscope: set[str] = set()
                 collect_scope_defs(st.body, cscope)
                 walk_stmts(st.body, scopes + [cscope])
-            elif isinstance(st, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+            elif isinstance(
+                st, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)
+            ):
                 continue
             elif isinstance(st, ast.AnnAssign):
                 if not has_future_ann:
@@ -388,7 +391,11 @@ class PortableChecks(unittest.TestCase):
                 self.assertEqual(data["aspect"], aspect)
                 self.assertEqual(data["seconds"], 2.0)
                 self.assertEqual(data["fps"], 25.0)
-                self.assertTrue(data["image"].endswith("waterfall-portrait.png" if aspect == "9:16" else "waterfall-wide.png"))
+                self.assertTrue(
+                    data["image"].endswith(
+                        "waterfall-portrait.png" if aspect == "9:16" else "waterfall-wide.png"
+                    )
+                )
                 self.assertTrue(data["shard_dense"])
             self.assertEqual(list(Path(folder).iterdir()), [])
 
@@ -414,7 +421,8 @@ class PortableChecks(unittest.TestCase):
                 return FakeArray(self.shape, self._data)
 
             def __setitem__(self, _idx, _val):
-                return None
+                if _idx == 0:
+                    self._data = _val.tobytes()
 
             def astype(self, _dtype):
                 return self
@@ -471,6 +479,10 @@ class PortableChecks(unittest.TestCase):
                 return self
 
         class FakeNP:
+            @staticmethod
+            def array_equal(a, b):
+                return a.shape == b.shape and a.tobytes() == b.tobytes()
+
             int16 = int
 
             @staticmethod
@@ -576,7 +588,9 @@ class PortableChecks(unittest.TestCase):
             def __init__(self):
                 self._shard_book = FakeBook()
                 self._eps = [FakeEP() for _ in range(36)]
-                self.forward = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("default forward called"))
+                self.forward = lambda *_a, **_kw: (_ for _ in ()).throw(
+                    AssertionError("default forward called")
+                )
 
             def modules(self):
                 return self._eps
@@ -587,6 +601,12 @@ class PortableChecks(unittest.TestCase):
         observed = {"load_kwargs": None, "steps": [], "mux_audio_shape": None, "advise": False}
 
         def fake_transformer_forward(self, *_a, **_kw):
+            p = self._sparse_plan
+            for layer in range(40):
+                kind = p.cfg.route(p.step, layer, p.is_sparse_step())
+                p.calls.append((layer, kind))
+                if kind == "sparse_c1":
+                    p.bounded_calls.append((True, 36.0))
             observed["steps"].append((self._sparse_plan.step, self._magcache.step, self._eps[0].step))
             return FakeTensor(1)
 
@@ -607,7 +627,7 @@ class PortableChecks(unittest.TestCase):
         class FakeTrace:
             def __init__(self, _rank, path=None):
                 self.data = {"initial": {"pswpout": 10}}
-                self.job = {"hot_idle": {"pswpout": 10}}
+                self.job = {"hot_idle": {"pswpout": 10, "allocated": 1024}}
 
             def begin(self, _tag):
                 pass
@@ -616,18 +636,24 @@ class PortableChecks(unittest.TestCase):
                 pass
 
             def idle(self):
-                self.job = {"hot_idle": {"pswpout": 10}}
+                self.job = {"hot_idle": {"pswpout": 10, "allocated": 1024}}
 
         class FakePlan:
-            def __init__(self):
+            valid, identity_blocks, max_mandatory, required, k_sel = 27000, 0, 32, 32, 128
+            measured_selection = None
+
+            def __init__(self, cfg):
                 self.step = -1
+                self.cfg = cfg
+                self.calls = []
+                self.bounded_calls = []
 
             @classmethod
             def from_sequence(cls, _seq, _pol):
-                return cls()
+                return cls(_pol)
 
             def is_sparse_step(self):
-                return self.step >= 4
+                return self.cfg.enabled and self.step not in self.cfg.dense_steps
 
         class FakeCacheState:
             def __init__(self, _cfg):
@@ -657,6 +683,15 @@ class PortableChecks(unittest.TestCase):
                 return video, audio
 
         class FakePipe:
+            @staticmethod
+            def load_image(_path):
+                return SimpleNamespace(resize=lambda size, _filter: size)
+
+            @staticmethod
+            def resizecrop(image, h, w):
+                observed["anchor_geometry"] = (h, w)
+                return image
+
             SIZES = {"540p": {"9:16": (512, 896)}}
 
             @staticmethod
@@ -680,13 +715,6 @@ class PortableChecks(unittest.TestCase):
                 def _decode_audio(_dec, _audio_lat):
                     # Verify channel-last stereo [S, 2] returned from _decode_audio.
                     return FakeArray((88200, 2), b"pcm")
-
-        @dataclass
-        class FakeSparseCfg:
-            enabled: bool = True
-            keep_frac: float = 0.30
-            dense_steps: tuple = (0, 1, 2, 3, 15)
-            protect_all_refs: bool = False
 
         @dataclass
         class FakeCacheCfg:
@@ -745,14 +773,27 @@ class PortableChecks(unittest.TestCase):
                 "stream_load": SimpleNamespace(advise_magi=lambda _r: observed.__setitem__("advise", True)),
                 "MagCacheConfig": FakeCacheCfg,
                 "MagCacheState": FakeCacheState,
-                "SparseConfig": FakeSparseCfg,
+                "SparseConfig": SparseConfig,
                 "SparsePlan": FakePlan,
-                "geometry": lambda _c, _e, _g, _d: (object(), FakeTensor(shape=(48, 13, 56, 32)), FakeTensor(shape=(100, 64))),
+                "geometry": lambda _c, _e, _g, _d: (
+                    object(),
+                    FakeTensor(shape=(48, 13, 56, 32)),
+                    FakeTensor(shape=(100, 64)),
+                ),
                 "mux": fake_mux,
-                "decode_video_sp4": lambda _v, _r, _d, _p, tail_dup=0: (FakeArray((49 + tail_dup, 896, 512, 3)), {"tail": tail_dup}),
+                "decode_video_sp4": lambda _v, _r, _d, _p, tail_dup=0: (
+                    FakeArray((49 + tail_dup, 896, 512, 3)),
+                    {"tail": tail_dup},
+                ),
                 "StepProfile": FakeProfile,
                 "encode_media_encoder_only": lambda _p, _r, _t, _d, root=None: {
-                    "request": {"resolution": "540p", "aspect_ratio": "9:16", "fps": 25.0, "seconds": 2.0, "seed": 121},
+                    "request": {
+                        "resolution": "540p",
+                        "aspect_ratio": "9:16",
+                        "fps": 25.0,
+                        "seconds": 2.0,
+                        "seed": 121,
+                    },
                     "first_frame": FakeTensor(shape=(48, 1, 56, 32)),
                 },
                 "encode_text_streaming_tp4": lambda *_a, **_kw: (FakeTensor(), {"text_s": 0.1}),
@@ -776,6 +817,33 @@ class PortableChecks(unittest.TestCase):
             self.assertTrue((run_dir / "timings-rank0.json").is_file())
             self.assertTrue((run_dir / "stage_c.json").is_file())
 
+            # The two measured steps follow a real two-step dense prefix.
+            observed["steps"].clear()
+            probe_args = unified_resident.parse_args(
+                [
+                    "--config",
+                    str(cfg),
+                    "--run-dir",
+                    str(root / "two"),
+                    "--probe-start",
+                    "2",
+                    "--limit",
+                    "2",
+                    "--decode-probe",
+                ]
+            )
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                probe = unified_resident.run_resident(probe_args, deps=deps)["timings"]
+            self.assertEqual(observed["anchor_geometry"], (896, 512))
+            self.assertTrue(json.loads((root / "two/stage_c.json").read_text())["frame0_replaced"])
+            self.assertEqual(probe["total_model_evaluations"], 4)
+            self.assertEqual(probe["measured_indices"], [2, 3])
+            self.assertEqual([r["measured"] for r in probe["steps"]], [False, False, True, True])
+            self.assertEqual(probe["steps"][2]["attention_kinds"], {"dense_sage": 36, "dense_bf16": 4})
+            self.assertEqual(probe["steps"][3]["protected_layers"], [0, 1, 38, 39])
+            self.assertTrue(probe["finite"])
+            self.assertEqual(len(probe["video_sha256"]), 64)
+            self.assertEqual(len(probe["audio_sha256"]), 64)
             # Full 16-step run into fresh directory invokes mux with [S, 2] stereo audio.
             args_full = unified_resident.parse_args(
                 [
@@ -796,6 +864,159 @@ class PortableChecks(unittest.TestCase):
             with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
                 with self.assertRaises(RuntimeError):
                     unified_resident.run_resident(args, deps=deps)
+
+    def test_resident_release_profiles(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "probe.json"
+            cfg.write_text(json.dumps(dict(prompt="studio", image="portrait.png", seconds=2, seed=121)))
+            options = ["--config", str(cfg), "--run-dir", str(root / "result"), "--dry-run"]
+
+            def dry(*args):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return unified_resident.run_resident(unified_resident.parse_args([*options, *args]))
+
+            modern = dry()
+            self.assertEqual(modern["cache_steps"], [6, 8, 10])
+            self.assertEqual(modern["dense_steps"], [0, 1, 2, 3, 15])
+            self.assertEqual(modern["exact_steps"], [0, 1, 15])
+            self.assertTrue(modern["protect_id_refs"])
+            self.assertEqual((modern["attn_backend"], modern["sparse_backend"]), ("sage", "c1"))
+            explicit = dry(
+                "--protect-id-refs", "--exact-steps", "0", "1", "15", "--dense", "0", "1", "2", "3", "15"
+            )
+            self.assertEqual(explicit, modern)
+            old = dry("--profile", "v1.0")
+            self.assertEqual((old["attn_backend"], old["sparse_backend"]), ("bf16", "bf16"))
+            self.assertFalse(old["protect_id_refs"])
+            self.assertEqual(old["cache_steps"], [6, 8, 10, 12])
+            self.assertFalse(dry("--protect-all-refs")["protect_id_refs"])
+            self.assertFalse(dry("--no-protect-id-refs")["protect_id_refs"])
+            exact = dry("--no-sparse", "--cache-steps")
+            self.assertEqual(exact["keep_frac"], 1.0)
+            self.assertEqual(exact["attn_backend"], "bf16")
+            self.assertFalse(exact["cache_steps"])
+            self.assertFalse((root / "result").exists())
+            for invalid in (
+                ["--cache-steps", "4", "6", "8", "10"],
+                ["--cache-steps", "12"],
+                ["--dense", "0", "15"],
+                ["--exact-steps", "0", "1"],
+                ["--probe-start", "2", "--limit", "15"],
+                ["--dense", "0", "1", "2", "2", "15"],
+            ):
+                with self.assertRaises(ValueError):
+                    dry(*invalid)
+
+    def test_real_reference_mask_and_v10_bytes(self):
+        import hashlib
+
+        spans = [
+            (174893, 179093),
+            (179093, 183189),
+            (183189, 187269),
+            (187269, 191349),
+            (191349, 195429),
+            (195429, 199509),
+        ]
+
+        def layout(**options):
+            return MaskLayout(
+                valid=199509,
+                video_tokens=172800,
+                audio_tokens=652,
+                text_tokens=1441,
+                frame_tokens=3600,
+                num_frames=48,
+                ref_spans=spans,
+                cfg=SparseConfig(keep_frac=0.3, **options),
+            )
+
+        modern = layout(protect_id_refs=True)
+        self.assertEqual((modern.identity_blocks, modern.required, modern.k_sel), (131, 526, 935))
+        self.assertEqual((modern.nbM, modern.nbN, modern.at_m_lo, modern.at_m_hi), (1559, 3118, 1350, 1366))
+        self.assertEqual(modern.identity_range, (2732, 2863))
+        self.assertTrue(all(((m >> 2732) & ((1 << 131) - 1)).bit_count() == 131 for m in modern.rows[:1350]))
+        self.assertEqual(layout(protect_all_refs=True).required, 701)
+        # Compare every byte of the CPU-generated masks with the known 720p rank receipts.
+        lut = [bytes((n >> i) & 1 for i in range(8)) for n in range(256)]
+        for plan, expected in [
+            (layout(), "b8612e0f9cf0a4a15139feceadd4f0e6dd7b92658881e2bc1b99a97b884b9aa7"),
+            (modern, "c8902aa1750dfe68442678026193882c88c8fc47d44d5b4e8cf58dea7589159c"),
+        ]:
+            raw = plan.packed()
+            stride = (plan.nbN + 7) // 8
+            h = hashlib.sha256()
+            for i in range(0, len(raw), stride):
+                h.update(b"".join(lut[v] for v in raw[i : i + stride])[: plan.nbN])
+            self.assertEqual(h.hexdigest(), expected)
+
+    def test_reference_edges_and_fallback_dispatch(self):
+        from typing import Optional
+
+        for spans, n in [([], 0), ([(257, 301)], 1), ([(257, 301), (301, 330)], 2)]:
+            m = MaskLayout(
+                valid=spans[-1][1] if n else 257,
+                video_tokens=192,
+                audio_tokens=64,
+                text_tokens=1,
+                frame_tokens=96,
+                num_frames=2,
+                ref_spans=spans,
+                cfg=SparseConfig(protect_id_refs=True),
+            )
+            self.assertEqual(m.k_sel, m.nbN)
+            self.assertTrue(all(z >> (m.nbN - 1) for z in m.rows))
+        # Stub only the device kernels. The real dispatcher must preserve the exact
+        # byte payload for dense BF16 and legacy sparse BF16, including signed zero.
+        payload = bytes.fromhex("008000000040803f0100c0ff")
+        tensor = SimpleNamespace(Tensor=object, bfloat16="bf16")
+
+        def arr(shape):
+            return SimpleNamespace(
+                shape=shape,
+                ndim=len(shape),
+                dtype="bf16",
+                is_contiguous=lambda: True,
+                device="cpu",
+                stride=lambda _axis: 1,
+            )
+
+        calls = []
+
+        def exact(*_args):
+            calls.append("dense")
+            return payload
+
+        def old(*_args):
+            calls.append("sparse")
+            return payload
+
+        dispatch = _load_pure_functions(
+            "src/magi2_gb10/runtime/sparse_attn_sm121.py",
+            {"sparse_attention_with_sinks"},
+            dict(
+                torch=tensor,
+                SparsePlan=object,
+                Optional=Optional,
+                dense_attention_with_sinks=exact,
+                _select_blocks=lambda *_args: None,
+                bf16_bsa=old,
+            ),
+        )["sparse_attention_with_sinks"]
+        tensors = (arr((37, 16, 128)), arr((37, 2, 128)), arr((37, 2, 128)), arr((16,)))
+        self.assertIs(dispatch(*tensors, None), payload)
+        cfg = SparseConfig(backend="bf16", sparse_backend="bf16")
+        for want in (False, True):
+            p = SimpleNamespace(
+                valid=37, calls=[], layer_index=3, audit_selection=False, kind=lambda: cfg.route(5, 3, want)
+            )
+            self.assertEqual(dispatch(*tensors, p), payload)
+        self.assertEqual(calls, ["dense", "dense", "sparse"])
+        self.assertEqual(SparseConfig(enabled=False, backend="sage").route(3, 4, False), "dense_bf16")
 
     def test_flat_shards_pure_math(self):
         ns = _load_pure_functions("src/magi2_gb10/runtime/flat_shards.py", {"align", "group_of"})
@@ -864,7 +1085,9 @@ class PortableChecks(unittest.TestCase):
                 p
                 for p in sorted(REPO.rglob("*"))
                 if p.is_file()
-                and not any(part in {".git", ".venv", "__pycache__", "runs", "inputs", "outputs"} for part in p.parts)
+                and not any(
+                    part in {".git", ".venv", "__pycache__", "runs", "inputs", "outputs"} for part in p.parts
+                )
                 and p.suffix != ".pyc"
             ]
 
