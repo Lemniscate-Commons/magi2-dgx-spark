@@ -1,0 +1,22 @@
+{
+  "jobs": [
+    {
+      "id": "guided",
+      "config": "sample_720p_i2av.example.json"
+    },
+    {
+      "id": "text",
+      "prompt": "A pine forest beside a river at dawn. Wind stirs the branches, with quiet birdsong and the sound of water.",
+      "image": null,
+      "reference_groups": [],
+      "resolution": "540p",
+      "aspect_ratio": "9:16",
+      "width": 512,
+      "height": 896,
+      "frames": 65,
+      "fps": 12.5,
+      "seconds": 5,
+      "seed": 121
+    }
+  ]
+}

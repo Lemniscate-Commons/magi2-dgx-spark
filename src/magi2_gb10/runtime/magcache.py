@@ -13,6 +13,7 @@ import torch.distributed as dist
 @dataclass(frozen=True)
 class MagCacheConfig:
     enabled: bool = False
+    steps: int = 16
     thresh: float = 0.16
     max_skips: int = 0
     max_consec: int = 1
@@ -25,19 +26,14 @@ class MagCacheConfig:
     gamma_clamp: tuple[float, float] = (0.85, 1.15)
 
     def __post_init__(self):
-        if not (
-            0 <= self.video_coeff <= 1
-            and 0 < self.max_ratio <= 2
-            and 0 <= self.feedback <= 1
-        ):
+        if not (0 <= self.video_coeff <= 1 and 0 < self.max_ratio <= 2 and 0 <= self.feedback <= 1):
             raise ValueError("Bad temporal coefficients")
         if self.max_consec != 1 or not 0 <= self.max_skips <= 4:
             raise ValueError("At most four isolated skips")
-        if not (
-            0 <= self.thresh < 1 and 0 < self.gamma_clamp[0] <= 1 <= self.gamma_clamp[1]
-        ):
+        if not (0 <= self.thresh < 1 and 0 < self.gamma_clamp[0] <= 1 <= self.gamma_clamp[1]):
             raise ValueError("Invalid drift budget or magnitude clamp")
-        if not {0, 1, 2, 3, 14, 15}.issubset(self.protected_steps):
+        edges = {*range(min(self.steps, 4)), *range(max(0, self.steps - 2), self.steps)}
+        if self.steps < 1 or not edges.issubset(self.protected_steps):
             raise ValueError("Unprotected early/late step")
 
 
@@ -57,11 +53,7 @@ class MagCacheState:
         self.peak_bytes = 0
 
     def bytes_used(self):
-        return sum(
-            x.nbytes
-            for x in (self.prev_probe, self.cached_res, self.older)
-            if x is not None
-        )
+        return sum(x.nbytes for x in (self.prev_probe, self.cached_res, self.older) if x is not None)
 
     def need_residual(self):
         if self.cfg.pressure_test:
@@ -88,7 +80,7 @@ class MagCacheState:
         # reductions, including those with no local audio, text or video rows.
         if not self.cfg.enabled or len(sizes) != 3 or sum(sizes) != len(probe):
             raise ValueError("Unexpected Layer-0 calibration call")
-        if self.step != len(self.history) or not 0 <= self.step < 16:
+        if self.step != len(self.history) or not 0 <= self.step < self.cfg.steps:
             raise ValueError("Out-of-order denoising step")
         prev = self.prev_probe
         stats = torch.zeros((3, 2), dtype=torch.float32, device=probe.device)
@@ -99,9 +91,7 @@ class MagCacheState:
                 x = probe[sl].float()
                 stats[m, 0].add_(torch.sum(x.square()))
                 if prev is not None:
-                    stats[m, 1].add_(
-                        torch.sum(x.sub_(prev.read(sl.start, sl.stop)).square())
-                    )
+                    stats[m, 1].add_(torch.sum(x.sub_(prev.read(sl.start, sl.stop)).square()))
                 del x
             pos += count
         if dist.is_initialized():
@@ -119,10 +109,7 @@ class MagCacheState:
             rel = math.sqrt(sum(x[1] for x in sq)) / max(math.hypot(*old), 1e-8)
             errs = [math.sqrt(x[1]) / max(n, 1e-8) for x, n in zip(sq, old)]
             lo, hi = self.cfg.gamma_clamp
-            gamma = [
-                max(lo, min(hi, c / p)) if p > 1e-6 else 1.0
-                for c, p in zip(cur[:2], old[:2])
-            ]
+            gamma = [max(lo, min(hi, c / p)) if p > 1e-6 else 1.0 for c, p in zip(cur[:2], old[:2])]
             # A quiet/drifting audio track cannot hide behind ~100k visual rows.
             budget = max(rel, errs[0], errs[1])
         cfg = self.cfg
@@ -152,9 +139,7 @@ class MagCacheState:
                 "budget": budget,
                 "gamma_v": gamma[0],
                 "gamma_a": gamma[1],
-                "reference_step": getattr(self, "last_active", None)
-                if old is not None
-                else None,
+                "reference_step": getattr(self, "last_active", None) if old is not None else None,
             }
         )
         self._current = cur
@@ -175,15 +160,9 @@ class MagCacheState:
         self.consec_skips = 0
 
     def apply_cached(self, hidden, sizes, gamma_v, gamma_a):
-        if (
-            self.cached_res is None
-            or self.older is None
-            or hidden.shape != self.cached_res.shape
-        ):
+        if self.cached_res is None or self.older is None or hidden.shape != self.cached_res.shape:
             raise ValueError("Stale residual")
-        ratio = extrapolation(
-            self.times, self.older_step, self.prior_step, self.step, self.cfg.max_ratio
-        )
+        ratio = extrapolation(self.times, self.older_step, self.prior_step, self.step, self.cfg.max_ratio)
         damp = ratio * self.cfg.video_coeff
         self.history[-1].update(
             ratio=ratio,
@@ -205,9 +184,7 @@ class MagCacheState:
             for a in range(left, right, 512):
                 b = min(a + 512, right)
                 if a >= sizes[0]:
-                    hidden[a:b].add_(
-                        self.cached_res.tail[a - sizes[0] : b - sizes[0]], alpha=scale
-                    )
+                    hidden[a:b].add_(self.cached_res.tail[a - sizes[0] : b - sizes[0]], alpha=scale)
                 else:
                     z = self.cached_res.read(a, b)
                     if predict:

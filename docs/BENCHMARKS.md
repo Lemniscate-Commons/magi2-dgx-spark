@@ -1,10 +1,25 @@
 # Four-node measurements
 
-All measurements below were collected on a four-node NVIDIA DGX Spark (GB10, Blackwell SM 12.1, `aarch64`, 121.63 GiB Linux `MemTotal` / node, dual-port 200 GbE switchless ConnectX-7 ring, 10 GbE `enP7s7` control plane, CUDA 13.0, PyTorch `2.13.0+cu130`, Triton `3.7.1`, Comfy Kitchen `0.2.31`, NCCL `2.31.2`). Private prompts, reference portraits, and raw media are excluded; public configs provide sanitized replacement templates.
+All measurements below were collected on a four-node NVIDIA DGX Spark (GB10, Blackwell SM 12.1, `aarch64`, 121.63 GiB Linux `MemTotal` / node, dual-port 200 GbE switchless ConnectX-7 ring, 10 GbE `enP7s7` control plane, CUDA 13.0, PyTorch `2.13.0+cu130`, Triton `3.7.1`, Comfy Kitchen `0.2.41` (current file audit), NCCL `2.31.2`). Private prompts, reference portraits, and raw media are excluded; public configs provide sanitized replacement templates.
 
 ---
 
-## v1.1.0 candidate · 720p integration benchmark
+## v1.2 warm integration controls
+
+The three-stage sum uses the maximum per phase across the four ranks. A 15-second, 16-step request emitted 189 frames at 12.5 fps. The previous tables include startup or loading where stated. Those totals use a different clock.
+
+| Input | Warm seconds | Notes |
+|---|---:|---|
+| 540p text | 557.85 | No visual tokens from references |
+| 720p text | 1,367.33 | Second request, same four workers |
+| 720p guided | 1,664.12 | 199,509 tokens, seed 121 |
+| Guided after driver update | 1,672.46 | First request, before cooling adjustment |
+
+The last two 720p requests on the updated driver took 3,039.79 s warm in aggregate (3,072.18 s including start and exit). All ranks loaded once, returned to their initial live allocations and recorded zero additional swap-out. On this fixed guided sample all 189 RGB frames, the latent arrays and PCM matched across drivers. The hottest node reached 87 °C, with 230 software and 11 hardware thermal event samples at roughly one-second intervals. The lowest available memory was 15.45 GiB.
+
+The guided small-face score averages four look medians on a fixed subject cohort. The result was 0.648116, close to the v1.0 control of 0.6484. Chrome remains sensitive to reflections and occlusion. A matching file on one input does not establish perceptual equivalence across other prompts. Pure text has no fixed identity target. The old Comfy Kitchen 0.2.31 metadata disagreed with the live files. Current version checks use the imported path and the package RECORD.
+
+## v1.1.0 historical · 720p integration benchmark
 
 The candidate policy was measured in the integration runner with the same five-shot input, six image references, first frame, seed 121, 199,509 valid tokens, 12.5 fps and 16 steps. Times below include process startup and exit. Stage times are separate maxima across ranks. Interpolation, loudness calibration and transfer are outside the native wall time. The packaged runner has separate short smoke tests.
 

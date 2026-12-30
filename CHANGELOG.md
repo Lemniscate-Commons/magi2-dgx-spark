@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.0 · Local release candidate
+
+- Added a single-load `--jobs` queue, optional first-frame input, arbitrary reference lists within upstream limits, explicit width, height and frame count, and custom step schedules. Collectives check rank agreement and idle allocations after each request.
+- Made Path 1A, IEEE routing with tile 8, and a 36-layer SageAttention tail the default. Retained the v1.0 and v1.1 presets. Release unused CUDA chunks before steps 2, 4 and 15 and after decode, with a low-UMA guard at 6 GiB.
+- Checked Comfy Kitchen 0.2.41 against installed files, exposed duplicate metadata, isolated per-rank compiler caches, and verified the NCCL 2.31.2 provider on CUDA 13.0.
+- Measured warm generation at 9m 18s for 540p text, 22m 47s for 720p text and 27m 44s for the original 720p guided case. The updated driver reproduced its latents, raw RGB and PCM exactly. See [measurements](docs/BENCHMARKS.md).
+
 ## v1.1.0 — 2026-12-30
 
 - Completed full-speed blind human A/B review (`v1.0` holds a slight edge on distant small-face consistency; full-speed perceptual difference is small) and promoted `v1.1.0` as the public release.

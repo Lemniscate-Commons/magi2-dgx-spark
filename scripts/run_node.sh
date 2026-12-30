@@ -10,7 +10,8 @@ shift 2
 }
 py="$MAGI2_PYTHON"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}" MAX_JOBS=2 TORCH_COMPILE_DISABLE=1
-export PYTORCH_ALLOC_CONF=expandable_segments:True
+mkdir -p -- "$TMPDIR" "$XDG_CACHE_HOME" "$TORCH_HOME" "$TRITON_CACHE_DIR" "$CUDA_CACHE_PATH" "$TORCHINDUCTOR_CACHE_DIR"
+export CUDA_MODULE_LOADING=LAZY PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1
 if [[ $job == cpu ]]; then
     export CUDA_VISIBLE_DEVICES="" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
     exec "$py" "$MAGI2_REPO/tests/test_cpu.py"
@@ -21,10 +22,7 @@ export NCCL_IB_ADDR_FAMILY=AF_INET NCCL_IB_ROCE_VERSION_NUM=2
 export NCCL_IB_SUBNET_AWARE_ROUTING=1 NCCL_IB_MERGE_NICS=1 NCCL_RUNTIME_CONNECT=1
 export NCCL_CUMEM_ENABLE=1 NCCL_CUMEM_HOST_ENABLE=0 NCCL_COLLNET_ENABLE=0 NCCL_NVLS_ENABLE=0
 export NCCL_DEBUG_FILE="$PWD/nccl-$job-%h-%p.log"
-if [[ -n ${MAGI2_NCCL_LIBRARY:-} ]]; then
-    [[ -r "$MAGI2_NCCL_LIBRARY" ]] || exit 2
-    export LD_PRELOAD="$MAGI2_NCCL_LIBRARY${LD_PRELOAD:+:$LD_PRELOAD}"
-fi
+echo "allocator=$PYTORCH_ALLOC_CONF triton=$TRITON_CACHE_DIR cuda=$CUDA_CACHE_PATH NCCL=${MAGI2_NCCL_LIBRARY:-system}" >&2
 case "$job" in
     verify) exec "$py" "$MAGI2_REPO/tests/verify_layer02_sm121.py" "$@" ;;
     decode) [[ $rank == 0 ]]; exec "$py" -m magi2_gb10.runtime.stage_c_decode "$@" ;;

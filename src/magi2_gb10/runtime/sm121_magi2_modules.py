@@ -49,14 +49,10 @@ def chunk_pre(self, s, ctx):
         offsets = [0]
         for n in ctx.sizes:
             offsets.append(offsets[-1] + n)
-        sizes = [
-            max(0, min(i + 1024, b) - max(i, a)) for a, b in zip(offsets, offsets[1:])
-        ]
+        sizes = [max(0, min(i + 1024, b) - max(i, a)) for a, b in zip(offsets, offsets[1:])]
         from types import SimpleNamespace
 
-        pieces.append(
-            mag.HyperConnection.pre(self, s[i : i + 1024], SimpleNamespace(sizes=sizes))
-        )
+        pieces.append(mag.HyperConnection.pre(self, s[i : i + 1024], SimpleNamespace(sizes=sizes)))
     return tuple(torch.cat(v) for v in zip(*pieces))
 
 
@@ -149,12 +145,28 @@ class MX(nn.Module):
         q, s = self.weight.mxfp8_weight, self.weight.mxfp8_scales
         if self.groups == 1:
             return sm121_mxfp8_linear(x, q, s)
+        if getattr(self, "single_out", False):
+            if sum(sizes) != x.shape[0] or len(sizes) != self.groups:
+                raise ValueError("MX group mismatch")
+            sizes_active = [(j, n) for j, n in enumerate(sizes) if n]
+            weights = q.chunk(self.groups)
+            scales = s.chunk(self.groups)
+            if len(sizes_active) == 1:
+                j = sizes_active[0][0]
+                return sm121_mxfp8_linear(x, weights[j], scales[j])
+            # The public GEMM API owns its output. With mixed groups, bound
+            # the live temporaries to one run; there is no cat of full slabs.
+            dest = x.new_empty((len(x), weights[0].size(0)), dtype=torch.bfloat16)
+            begin = 0
+            for j, n in sizes_active:
+                sub = slice(begin, begin + n)
+                dest[sub].copy_(sm121_mxfp8_linear(x[sub], weights[j], scales[j]))
+                begin += n
+            return dest
         return torch.cat(
             [
                 sm121_mxfp8_linear(rows, b, c)
-                for rows, b, c in zip(
-                    x.split(sizes), q.chunk(self.groups), s.chunk(self.groups)
-                )
+                for rows, b, c in zip(x.split(sizes), q.chunk(self.groups), s.chunk(self.groups))
                 if len(rows)
             ]
         )
@@ -181,11 +193,7 @@ def routing(m, x, max_routes=131072):
                     return
                 tokens = torch.cat([b[1] for b in batch])
                 indices = [b[0] for b in batch]
-                rows = (
-                    block[:, h]
-                    .index_select(0, tokens // m.top_k)
-                    .split([len(b[1]) for b in batch])
-                )
+                rows = block[:, h].index_select(0, tokens // m.top_k).split([len(b[1]) for b in batch])
                 outs = m.evaluate(rows, indices)
                 weights = probs[h].flatten()[tokens, None]
                 result[begin : begin + len(block), h].index_add_(
@@ -246,9 +254,7 @@ class EP(mag.MultiHeadMoE):
         lut = byte_table(heads.device)
         if self.swap:
             lut = reverse_table(heads.device)
-        if self.backend == "w4a16" or (
-            self.backend == "flashinfer_hybrid" and self.step < 2
-        ):
+        if self.backend == "w4a16" or (self.backend == "flashinfer_hybrid" and self.step < 2):
             out = p0_route.routing(self, heads, lut)
         else:
             from magi2_gb10.runtime import fi_batched
@@ -259,9 +265,7 @@ class EP(mag.MultiHeadMoE):
                 video, other = self.indices
                 out = torch.empty_like(heads)
                 if len(video):
-                    out.index_copy_(
-                        0, video, fi_batched.routing(self, heads.index_select(0, video))
-                    )
+                    out.index_copy_(0, video, fi_batched.routing(self, heads.index_select(0, video)))
                 if len(other):
                     out.index_copy_(
                         0,
@@ -276,18 +280,10 @@ class KVAttention(mag.Attention):
         rows, H, G, D = len(x), self.num_heads_q, self.num_heads_kv, self.head_dim
         x = self.pre_norm(x, ctx.sizes)
         gate = self.linear_g(x.float(), ctx.sizes).sigmoid()
-        q, k, v = self.linear_qkv(x, ctx.sizes).split(
-            [self.q_size, self.kv_size, self.kv_size], 1
-        )
-        q = mag.apply_rope(
-            self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope
-        )
-        k = mag.apply_rope(
-            self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope
-        )
-        kv = parallel.gather_rows(
-            torch.stack([k, v.reshape(rows, G, D)[ctx.inv_perm]], 1)
-        )[: ctx.valid]
+        q, k, v = self.linear_qkv(x, ctx.sizes).split([self.q_size, self.kv_size, self.kv_size], 1)
+        q = mag.apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
+        k = mag.apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
+        kv = parallel.gather_rows(torch.stack([k, v.reshape(rows, G, D)[ctx.inv_perm]], 1))[: ctx.valid]
         valid = max(0, min(rows, ctx.valid - parallel.rank() * rows))
         y = torch.zeros_like(q)
         if valid:
@@ -298,12 +294,8 @@ class KVAttention(mag.Attention):
                 softmax_scale=D**-0.5,
                 return_attn_probs=True,
             )
-            y[:valid] = (
-                o[0].float() * torch.sigmoid(lse[0].T - self.sinks)[..., None]
-            ).bfloat16()
-        return self.linear_proj(
-            (y[ctx.perm].float() * gate[..., None]).flatten(1).bfloat16(), ctx.sizes
-        )
+            y[:valid] = (o[0].float() * torch.sigmoid(lse[0].T - self.sinks)[..., None]).bfloat16()
+        return self.linear_proj((y[ctx.perm].float() * gate[..., None]).flatten(1).bfloat16(), ctx.sizes)
 
 
 DENSE = (
@@ -345,9 +337,7 @@ def build(
     for i, l in enumerate(model.block.layers):
         l.attention.layer_index = i
         l.forward = p0.layer.__get__(l)
-        l.mlp.forward = (p0.moe if hasattr(l.mlp, "moe_mlp") else p0.dense).__get__(
-            l.mlp
-        )
+        l.mlp.forward = (p0.moe if hasattr(l.mlp, "moe_mlp") else p0.dense).__get__(l.mlp)
         if not kv:
             l.attention.forward = p0.attention.__get__(l.attention)
         if kv:
@@ -413,20 +403,10 @@ def load(
     if shard_dense:
         from magi2_gb10.runtime.flat_shards import FlatShards
 
-        if not (
-            local_router
-            and not dense_mxfp8
-            and split == "bf16"
-            and backend == "w4a16"
-            and fused
-        ):
-            raise ValueError(
-                "Sharding requires the original BF16 boundaries/split, W4A16 and local router"
-            )
+        if not (local_router and not dense_mxfp8 and split == "bf16" and backend == "w4a16" and fused):
+            raise ValueError("Sharding requires the original BF16 boundaries/split, W4A16 and local router")
         book = FlatShards(targets, rank, device)
-    files = [
-        root / f"base/model-{i:05d}-of-00041.safetensors" for i in [1, 2, 3, 40, 41]
-    ]
+    files = [root / f"base/model-{i:05d}-of-00041.safetensors" for i in [1, 2, 3, 40, 41]]
     for i in range(2, 38):
         p = root / f"quant_46/layer_{i:02d}"
         files.extend(

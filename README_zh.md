@@ -1,4 +1,4 @@
-# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.1.0）
+# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.2.0）
 
 [English](README.md) · 简体中文
 
@@ -8,11 +8,26 @@
 
 > **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 
+## v1.2.0 · 四机常驻生成时间
+
+编码、去噪、解码与封装三个阶段各取四机最大值再相加。启动、加载权重、退出、回传及可选后期处理单列。这组基准采用 16 步，请求 15 秒，原生 12.5 帧每秒，实际输出 189 帧、15.12 秒。
+
+| 输入 | 常驻 A + B + C | 秒 |
+|---|---:|---:|
+| 540p 纯文本 | **9 分 18 秒** | 557.85 |
+| 720p 纯文本 | **22 分 47 秒** | 1,367.33 |
+| 720p 首帧与六组参考 | **27 分 44 秒** | 1,664.12 |
+| 相同 720p 输入，更新驱动后、调整风道前 | **27 分 52 秒** | 1,672.46 |
+
+更新后的两项 720p 任务先跑参考图，再跑纯文本，合计常驻 **50 分 40 秒**。权重只加载一次，四机任务间及结束后的 CUDA 已分配量均增长 **0 字节**。驱动 580.178.04 与 580.196.11 在这组固定参考输入上得到逐字节相同的潜变量、RGB 和 PCM。调整风道前最慢节点曾达到 87 °C。硬件、提示词长度、散热和编译缓存会影响用时。纯文本输入没有身份锚点，序列也更短。
+
+默认使用 IEEE 路由（tile 8）、Path 1A 稀疏注意力，保留比例 30%，有身份参考时优先保护前两张。仅第 6、8、10 步允许复用缓存。第 0、1 步全层 BF16，第 2、3、15 步的中间 36 层使用 SageAttention。可用 `--profile v1.1` 切回 C1 和全 BF16 末步，用 `--profile v1.0` 切回原 BF16 注意力路径。画质测量范围见[基准文档](docs/BENCHMARKS.md)。
+
 ## v1.1.0 正式版
 
 四台 GB10 的五造型 720p 基准从 34 分 15 秒缩短到 **30 分 46 秒**（1,845.60 秒），用时减少 **10.2%**。单机系统内存峰值 99.24 GiB。四机均无新增换出，去噪和解码后两次热空闲采样的 CUDA 已分配内存相差 0 字节。长片数据来自实测集成版本，提交树另做短片烟测。插帧和响度处理另计。
 
-默认将前两张参考图视为身份肖像。请把身份图放在前面，若参考图用途不同，可用 `--no-protect-id-refs` 关闭。第 0、1、15 步全层使用稠密 BF16，第 2、3 步的中间 36 层调用 SageAttention 2.2.0。其余实算步使用保留 30% 块的稀疏注意力，QK 用 INT8，PV 用 BF16。只允许第 6、8、10 步复用缓存。
+v1.1 将前两张参考图视为身份肖像。请把身份图放在前面，若参考图用途不同，可用 `--no-protect-id-refs` 关闭。第 0、1、15 步全层使用稠密 BF16，第 2、3 步的中间 36 层调用 SageAttention 2.2.0。其余实算步使用保留 30% 块的稀疏注意力，QK 用 INT8，PV 用 BF16。只允许第 6、8、10 步复用缓存。
 
 **人工审片结论**：已完成全速匿名 A/B 盲测（`v1.0` 在远景小脸维持上略优一点，全速观感差异已很小）。已知逐镜说明：银色镜面一段可能遮住眼睛，洋红转身时头发可能扫过脸；详见[逐镜对照](docs/BENCHMARKS.md)和[质量限制](docs/ERROR_BUDGET.md)。加 `--profile v1.0` 可逐字节恢复旧版 BF16 注意力、原有路由配置和四个缓存位置，无需 SageAttention。
 
@@ -74,7 +89,7 @@ flowchart TB
 
 ## 快速开始
 
-需四台 Linux `aarch64` GB10 主机，安装 CUDA 13.0、PyTorch 2.13.0、Triton 3.7.1、Comfy Kitchen 0.2.31、Transformers 5.17.0、NCCL 2.31.2（CX7 RoCEv2 双口环路）与 FFmpeg（支持 H.264/AAC）。
+需四台 Linux `aarch64` GB10 主机，安装 CUDA 13.0、PyTorch 2.13.0、Triton 3.7.1、Comfy Kitchen 0.2.41、Transformers 5.17.0、NCCL 2.31.2（CX7 RoCEv2 双口环路）与 FFmpeg（支持 H.264/AAC）。
 
 ### 1. 克隆仓库、配置各节点并另行取得外部权重与上游源码
 
@@ -89,12 +104,13 @@ bash scripts/setup_upstream.sh --instructions
 
 运行前请另行对照官方 Hugging Face 摘要校验第 41 号分片（不在 40 分片摘要子集内）与 `ear_vae_44k.pyt`（上游 `ear_vae.py` 以 `weights_only=False` 加载）。此外完整 TP-4 分发会调用 `qwen_pack.py`，需安装含 `transformers` 的 `[runtime]` 依赖组（仅 `[quant]` 不足）。
 
+在各机用 `MAGI2_NCCL_LIBRARY` 指定 NCCL 2.31.2 的绝对路径。启动器核对实际加载的符号来源及版本。先用 `rdma link` 核对默认双 HCA 模板，只有硬件匹配时才使用注释中的四 HCA 示例。私网配置不纳入版本控制。`MAGI2_CACHE_ROOT` 分离每个 rank 的 CUDA 和 Triton 编译缓存。建议使用 `PYTORCH_ALLOC_CONF=backend:native`，启动器拒绝冲突的分配器别名及可扩展内存段。依赖报告会列出重复的安装元数据。实测环境虽留有 0.2.31 旧记录，Comfy Kitchen 生效文件与 0.2.41 的清单一致。
+
 ### 2. 安装环境并运行便携自检
 
 ```bash
 bash scripts/setup_env.sh
-# 在所有节点安装与 SM121 及本机 CUDA 兼容的 SageAttention 2.2.0，旧版档可跳过。
-.venv/bin/python -m pip install -e ".[sage]"
+# 准备适配 SM121 的 SageAttention 2.2.0 构建。
 source scripts/env.sh
 "$MAGI2_PYTHON" scripts/deps.py
 PYTHONPATH=src "$MAGI2_PYTHON" -m unittest -v tests/test_portable.py
@@ -118,7 +134,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET/IB 通信
 ```
 
-### 4. 启动 v1.1 单进程常驻原生 720p（或 540p）推理
+### 4. 启动 v1.2 单进程常驻原生 720p（或 540p）推理
 
 在 rank 0 准备自备首帧图片（如 `inputs/sample-portrait.png`），四台主机同时运行：
 
@@ -138,12 +154,23 @@ bash scripts/run_unified.sh --run-id demo540 --profile v1.0 --resolution 540p --
 
 原三进程分阶段参考脚本仍保留在 `scripts/run_benchmark_540p.sh --run-id demo540`。
 
+### 5. 在同一组进程里连续生成
+
+复制[队列示例](configs/jobs.example.json)，在 rank 0 准备媒体，四台机器传入相同队列和未使用过的运行编号，输出在 `MAGI2_RUN_DIR/<run-id>/<id>` 下。
+
+```bash
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --dry-run
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --save-artifacts
+```
+
+每项可写入完整参数，或用 `{"id":"shot","config":"request.json"}` 引用独立文件。纯文本任务用 `"image":null` 和 `"reference_groups":[]`，不固定首帧。参考组可为图片、音频、视频或配对音视频，数量仍受上游模型限制。保留原始提示词。若前两张图并非身份参考，可加 `--no-protect-id-refs`。用 `--geometry 512 896 65` 指定宽、高及准确帧数，宽高须为 16 的倍数。用 `--steps N` 或 `--step-schedule 1 0.8 0.45 0` 指定步数或严格递减的未平移时间序列。命令行覆盖项作用于整个队列。短日程需另做画质验证。`--save-artifacts` 还会保存原始条件和未压缩数组，建议保存在仓库外。
+
 ## 文档导航
 
 - [架构说明 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — 四机分摊 `FlatShards`、流式 Qwen TP-4、多模态块稀疏 Triton 注意力、融合 W4A16 MoE、`MagCache`、SP-4 VAE 与 CX7 无交换机环路。
-- [实测数据 (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — v1.1 候选与历史版本 540p/720p 计时、每卡权重明细、Layer-02 精度核验、缓存标定与热空闲常驻数据。
+- [实测数据 (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — v1.2 与历史版本 540p/720p 计时、每卡权重明细、Layer-02 精度核验、缓存标定与热空闲常驻数据。
 - [误差账本与排障手册 (`docs/ERROR_BUDGET.md`)](docs/ERROR_BUDGET.md) — 四档等价性/损耗分级、防误差滚雪球防火墙、观感质检门禁与集群常见故障排查。
-- [路线图](docs/ROADMAP.md) — v1.1 实测与 v1.2 的 25–27 分钟研究目标。
+- [路线图](docs/ROADMAP.md) — 实测进展与 25–27 分钟研究目标。
 
 ## 署名与许可
 

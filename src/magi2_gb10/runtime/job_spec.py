@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only request and schedule validation for the four-rank resident runner."""
+
+import json
+import math
+import re
+from pathlib import Path
+
+PRESETS = ("v1.2", "v1.1", "v1.0")
+REPO = Path(__file__).resolve().parents[3]
+MEDIA = {"image_path", "video_path", "audio_path"}
+
+
+def _path(value, directory):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Expected a non-empty media path")
+    p = Path(value).expanduser()
+    if p.is_absolute():
+        return str(p.resolve())
+    nearby = directory / p
+    return str((nearby if nearby.exists() else REPO / p).resolve())
+
+
+def _groups(groups, directory):
+    if not isinstance(groups, list):
+        raise ValueError("reference_groups must be an array")
+    result = []
+    for row in groups:
+        if not isinstance(row, dict) or not row or not set(row) <= MEDIA:
+            raise ValueError("Unknown reference group")
+        if "image_path" in row and len(row) != 1:
+            raise ValueError("Image references occupy separate groups")
+        result.append({k: _path(path, directory) for k, path in row.items()})
+    return result
+
+
+def _number(value, name, integer=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    if integer and not isinstance(value, int):
+        raise ValueError(f"{name} must be integral")
+    return value
+
+
+def _spec(args, src, path):
+    if not isinstance(src, dict) or not isinstance(src.get("prompt"), str) or not src["prompt"].strip():
+        raise ValueError("A non-empty prompt is required")
+    if src.get("enhance_prompt", False) is not False:
+        raise ValueError("The resident runner preserves the supplied prompt. Disable enhancement.")
+
+    def option(name, default=None):
+        value = getattr(args, name, None)
+        return value if value is not None else src.get(name, default)
+
+    res = option("resolution", "540p")
+    aspect = args.aspect or src.get("aspect_ratio", "9:16")
+    if res not in ("540p", "720p") or aspect not in ("9:16", "16:9", "4:3", "3:4", "1:1", "21:9"):
+        raise ValueError("Unsupported preset geometry")
+    w, h, f = (option(k) for k in ("width", "height", "frames"))
+    if args.geometry:
+        if any(v is not None for v in (args.width, args.height, args.frames)):
+            raise ValueError("Use --geometry or individual size options")
+        w, h, f = args.geometry
+    if (w is None) != (h is None):
+        raise ValueError("Provide both width and height")
+    if w is not None:
+        if any(_number(v, "dimension", True) < 16 or v % 16 for v in (w, h)) or max(w, h) < 32:
+            raise ValueError("VAE dimensions must be positive multiples of 16 and support four strips")
+    if f is not None and _number(f, "frames", True) < 1:
+        raise ValueError("frames must be positive")
+    seconds = _number(option("seconds", 5.0), "seconds")
+    fps = _number(option("fps", 12.5 if seconds >= 10 else 25.0), "fps")
+    if seconds <= 0 or fps not in (12.5, 25.0):
+        raise ValueError("Use a positive duration and 12.5 or 25 fps")
+    if f is not None and args.seconds is None and "seconds" not in src:
+        seconds = f / fps
+    seed = _number(option("seed", 121), "seed", True)
+    image = option("image")
+    if args.no_image:
+        image = None
+    elif not image and isinstance(src.get("images"), dict):
+        image = src["images"].get(aspect)
+    refs = _groups(src.get("reference_groups", []), path.parent)
+    return dict(
+        config=str(path),
+        prompt=src["prompt"],
+        image=_path(image, path.parent) if image is not None else None,
+        reference_groups=refs,
+        resolution=res,
+        aspect_ratio=aspect,
+        seconds=seconds,
+        fps=float(fps),
+        seed=seed,
+        width=w,
+        height=h,
+        frames=f,
+    )
+
+
+def resolve_request_spec(args):
+    path = Path(args.config).expanduser().resolve()
+    return _spec(args, json.loads(path.read_text(encoding="utf-8-sig")), path)
+
+
+def queue(args):
+    if args.config:
+        return [(None, resolve_request_spec(args))]
+    path = Path(args.jobs).expanduser().resolve()
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    rows = raw.get("jobs") if isinstance(raw, dict) else raw
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Expected a nonempty queue")
+    result = []
+    seen = set()
+    for i, row in enumerate(rows):
+        if isinstance(row, str):
+            row = {"config": row}
+        if not isinstance(row, dict):
+            raise ValueError("Expected job object or request filename")
+        name = row.get("id", f"job-{i:03d}")
+        if not isinstance(name, str) or not re.fullmatch("[a-zA-Z0-9_-]+", name) or name.casefold() in seen:
+            raise ValueError("Job IDs must be unique path-safe names")
+        seen.add(name.casefold())
+        origin = path
+        if "config" in row:
+            if set(row) - {"config", "id"}:
+                raise ValueError("Use either an inline request or a config filename")
+            origin = (path.parent / row["config"]).resolve()
+            row = json.loads(origin.read_text(encoding="utf-8-sig"))
+        result.append((name, _spec(args, row, origin)))
+    return result
+
+
+def resolve_schedule(args):
+    custom = args.step_schedule
+    if custom is not None:
+        if args.steps is not None and args.steps != len(custom) - 1:
+            raise ValueError("steps must match the number of schedule intervals")
+        if (
+            len(custom) < 2
+            or custom[0] != 1
+            or custom[-1] != 0
+            or not all(math.isfinite(a) and a > b for a, b in zip(custom, custom[1:]))
+        ):
+            raise ValueError("The unshifted schedule must descend from 1 to 0")
+        args.steps = len(custom) - 1
+    if args.steps is None:
+        args.steps = 16
+    count = args.steps
+    if count <= 0:
+        raise ValueError("A positive step count is required")
+    if args.limit is None:
+        args.limit = count
+    last = count - 1
+    current = args.profile == "v1.2"
+    legacy = args.profile == "v1.0"
+    if args.no_sparse:
+        args.keep_frac = 1.0
+    if args.keep_frac == 1.0:
+        args.attn_backend = args.sparse_backend = "bf16"
+    if args.attn_backend is None:
+        args.attn_backend = "bf16" if legacy else "sage"
+    if args.sparse_backend is None:
+        args.sparse_backend = {"v1.2": "a", "v1.1": "c1", "v1.0": "bf16"}[args.profile]
+    if args.router is None:
+        args.router = "ieee" if current else "base"
+    if args.dense_steps is None:
+        args.dense_steps = sorted({*range(min(count, 4)), last})
+    if args.exact_steps is None:
+        args.exact_steps = sorted({*range(min(count, 2)), last})
+    if args.tail_sage is None:
+        args.tail_sage = 36 if current and count > 2 and args.attn_backend == "sage" else 0
+    if args.protect_id_refs is None:
+        args.protect_id_refs = not legacy and not args.protect_all_refs and args.keep_frac < 1
+    if args.cache_steps is None:
+        args.cache_steps = (
+            ([6, 8, 10, 12] if legacy else [6, 8, 10]) if count == 16 and custom is None else []
+        )
+    if legacy and (args.protect_id_refs or args.attn_backend != "bf16" or args.sparse_backend != "bf16"):
+        raise ValueError("The v1.0 preset uses BF16 attention")
+    if not current and (args.sparse_backend == "a" or args.router != "base" or args.tail_sage):
+        raise ValueError("Use v1.2 for Path 1A, IEEE routing or tail Sage")
+    return args
+
+
+def _validate_args(args, spec):
+    if not (0 < args.keep_frac <= 1 and 0 <= args.cache_thresh < 1):
+        raise ValueError("Invalid attention fraction or cache threshold")
+    n = args.steps
+    stop = args.limit + args.probe_start
+    if args.limit < 1 or args.probe_start < 0 or stop > n or (args.probe_start and stop == n):
+        raise ValueError("Invalid probe or prefix")
+    for values in (args.dense_steps, args.exact_steps, args.cache_steps):
+        if len(set(values)) != len(values) or any(x < 0 or x >= n for x in values):
+            raise ValueError("Step indices must be unique and within the schedule")
+    edges = {*range(min(n, 2)), n - 1}
+    if stop == n and not edges.issubset(args.dense_steps):
+        raise ValueError("Full runs protect the first two and last steps")
+    if args.profile != "v1.0" and not edges.issubset(args.exact_steps):
+        raise ValueError("Preserve the boundary policy. Use --tail-sage to override the tail interior.")
+    if args.tail_sage and (n < 3 or n - 1 not in args.dense_steps or args.attn_backend != "sage"):
+        raise ValueError("Sage tail requires at least three steps, a dense final step, and Sage")
+    if args.shard_dense and args.split_dtype != "bf16":
+        raise ValueError("Dense sharding requires BF16 split weights")
+    skips = set(args.cache_steps)
+    if n == 16 and args.profile != "v1.0" and not skips.issubset({6, 8, 10}):
+        raise ValueError("The calibrated 16-step profile permits skips only at 6, 8 and 10")
+    if (
+        len(skips) > 4
+        or any(i < 4 or i >= n - 2 or i + 1 in skips for i in skips)
+        or skips.intersection(args.dense_steps)
+    ):
+        raise ValueError("Use at most four isolated, unprotected middle steps")
+    if args.save_artifacts and stop < n:
+        raise ValueError("Save full artifacts only for complete runs")
+
+
+def cleanup_reason(step, count, available_kib):
+    """Zero-based transition points. The safety threshold applies to host UMA headroom."""
+    if step in {2, 4, count - 1} and step > 0:
+        return "phase"
+    if available_kib is not None and available_kib < 6 * 2**20:
+        return "low_uma"
+    return None

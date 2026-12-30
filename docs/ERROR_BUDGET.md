@@ -1,6 +1,10 @@
 # 4-Tier Equivalence Ledger, Perceptual QA & Troubleshooting
 
-## v1.1 candidate review
+## v1.2 reproduction
+
+Compare raw latent tensor hashes, uncompressed RGB and PCM on the same prompts, references and seed. Also record worst-rank memory headroom, per-node thermal events and live allocation growth after each queue entry. Distinguish a cache release from a change in live tensor storage. The [integration controls](BENCHMARKS.md) used the same hardware and first frame across drivers. T2V, different frame counts and custom step curves require their own perceptual evaluation.
+
+## v1.1 historical review
 
 Full-speed human approval remains open. The five-second candidate passed matched tests with uncached, three-skip and four-skip controls. The 15-second integration exposed additional pose and occlusion drift. The following scores use the original reference portrait and decoded RGB frames before interpolation or encoding. Missing detections are excluded. Each shot window stays fixed in time.
 

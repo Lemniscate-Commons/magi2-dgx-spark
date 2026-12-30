@@ -53,8 +53,7 @@ def _sink(H, R, P):
     b = tl.arange(0, 8)
     tl.store(
         P + t[:, None] * 8 + b[None, :],
-        tl.sigmoid(tl.load(H + t[:, None] * 24 + b[None, :]))
-        * tl.where(b[None, :] >= 4, 2.0, 1.0),
+        tl.sigmoid(tl.load(H + t[:, None] * 24 + b[None, :])) * tl.where(b[None, :] >= 4, 2.0, 1.0),
     )
 
 
@@ -77,9 +76,7 @@ def _mix(S, P, R, X, D: tl.constexpr, POST: tl.constexpr, B: tl.constexpr):
                 + c * tl.load(ptr + 2).to(tl.float32)
                 + d * tl.load(ptr + 3).to(tl.float32)
             )
-            tl.store(
-                base + k * D, val + out * tl.load(P + t * 8 + 4 + k).to(tl.float32)
-            )
+            tl.store(base + k * D, val + out * tl.load(P + t * 8 + 4 + k).to(tl.float32))
     else:
         p = P + t * 8
         val = (
@@ -149,18 +146,10 @@ def _mhc_fused_boundary_kernel(
     for c0 in range(0, D, BK):
         offs_c = c0 + offs_k0
         s_row_base = offs_m[:, None].to(tl.int64) * stride_s_row + offs_c[None, :]
-        a = tl.load(S + s_row_base + 0 * D, mask=mask_m[:, None], other=0.0).to(
-            tl.float32
-        )
-        b = tl.load(S + s_row_base + 1 * D, mask=mask_m[:, None], other=0.0).to(
-            tl.float32
-        )
-        c = tl.load(S + s_row_base + 2 * D, mask=mask_m[:, None], other=0.0).to(
-            tl.float32
-        )
-        d = tl.load(S + s_row_base + 3 * D, mask=mask_m[:, None], other=0.0).to(
-            tl.float32
-        )
+        a = tl.load(S + s_row_base + 0 * D, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        b = tl.load(S + s_row_base + 1 * D, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        c = tl.load(S + s_row_base + 2 * D, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        d = tl.load(S + s_row_base + 3 * D, mask=mask_m[:, None], other=0.0).to(tl.float32)
 
         if DO_POST:
             ov = tl.load(
@@ -169,32 +158,16 @@ def _mhc_fused_boundary_kernel(
                 other=0.0,
             ).to(tl.float32)
             y0 = (
-                a * r00[:, None]
-                + b * r01[:, None]
-                + c * r02[:, None]
-                + d * r03[:, None]
-                + ov * p0v[:, None]
+                a * r00[:, None] + b * r01[:, None] + c * r02[:, None] + d * r03[:, None] + ov * p0v[:, None]
             ).to(tl.bfloat16)
             y1 = (
-                a * r10[:, None]
-                + b * r11[:, None]
-                + c * r12[:, None]
-                + d * r13[:, None]
-                + ov * p1v[:, None]
+                a * r10[:, None] + b * r11[:, None] + c * r12[:, None] + d * r13[:, None] + ov * p1v[:, None]
             ).to(tl.bfloat16)
             y2 = (
-                a * r20[:, None]
-                + b * r21[:, None]
-                + c * r22[:, None]
-                + d * r23[:, None]
-                + ov * p2v[:, None]
+                a * r20[:, None] + b * r21[:, None] + c * r22[:, None] + d * r23[:, None] + ov * p2v[:, None]
             ).to(tl.bfloat16)
             y3 = (
-                a * r30[:, None]
-                + b * r31[:, None]
-                + c * r32[:, None]
-                + d * r33[:, None]
-                + ov * p3v[:, None]
+                a * r30[:, None] + b * r31[:, None] + c * r32[:, None] + d * r33[:, None] + ov * p3v[:, None]
             ).to(tl.bfloat16)
             tl.store(S + s_row_base + 0 * D, y0, mask=mask_m[:, None])
             tl.store(S + s_row_base + 1 * D, y1, mask=mask_m[:, None])
@@ -217,30 +190,22 @@ def _mhc_fused_boundary_kernel(
 
         sum_sq += tl.sum(f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3, axis=1)
 
-        wf0 = tl.load(
-            W + w_n_off + (0 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
-        )
+        wf0 = tl.load(W + w_n_off + (0 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0)
         wh0 = wf0.to(tl.bfloat16)
         acc_h = tl.dot(y0, tl.trans(wh0), acc_h)
         acc_h = tl.dot(y0, tl.trans((wf0 - wh0.to(tl.float32)).to(tl.bfloat16)), acc_h)
 
-        wf1 = tl.load(
-            W + w_n_off + (1 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
-        )
+        wf1 = tl.load(W + w_n_off + (1 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0)
         wh1 = wf1.to(tl.bfloat16)
         acc_h = tl.dot(y1, tl.trans(wh1), acc_h)
         acc_h = tl.dot(y1, tl.trans((wf1 - wh1.to(tl.float32)).to(tl.bfloat16)), acc_h)
 
-        wf2 = tl.load(
-            W + w_n_off + (2 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
-        )
+        wf2 = tl.load(W + w_n_off + (2 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0)
         wh2 = wf2.to(tl.bfloat16)
         acc_h = tl.dot(y2, tl.trans(wh2), acc_h)
         acc_h = tl.dot(y2, tl.trans((wf2 - wh2.to(tl.float32)).to(tl.bfloat16)), acc_h)
 
-        wf3 = tl.load(
-            W + w_n_off + (3 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0
-        )
+        wf3 = tl.load(W + w_n_off + (3 * D + offs_c)[None, :], mask=mask_n[:, None], other=0.0)
         wh3 = wf3.to(tl.bfloat16)
         acc_h = tl.dot(y3, tl.trans(wh3), acc_h)
         acc_h = tl.dot(y3, tl.trans((wf3 - wh3.to(tl.float32)).to(tl.bfloat16)), acc_h)
@@ -346,9 +311,7 @@ def pre(self, s, ctx):
 
 def post_and_pre(s, p_prev, r_prev, out_prev, next_hc, ctx):
     assert out_prev.is_contiguous()
-    return _run_mhc_proj(
-        s, next_hc, ctx, do_post=True, p_prev=p_prev, r_prev=r_prev, out_prev=out_prev
-    )
+    return _run_mhc_proj(s, next_hc, ctx, do_post=True, p_prev=p_prev, r_prev=r_prev, out_prev=out_prev)
 
 
 def post_mix(s, p, r, out):
@@ -463,9 +426,7 @@ def transformer_forward(self, x, text, coords, modality, time_features, valid):
     s = hidden.view(len(hidden), 4, -1)
 
     # Run layer 0 (dense MLP, current attention policy).
-    h0_snap = (
-        hidden.clone() if (magcache is not None and magcache.cfg.enabled) else None
-    )
+    h0_snap = hidden.clone() if (magcache is not None and magcache.cfg.enabled) else None
     if book is not None:
         book.enter(0)
     p, r, inp = pre(layers[0].mhc_attn, s, ctx)
@@ -506,8 +467,6 @@ def transformer_forward(self, x, text, coords, modality, time_features, valid):
             # the exact body reference immediately.
             h1_snap = probe.copy_(hidden) if magcache.need_residual() else None
             del probe
-            if len(hidden) > 40000:
-                torch.cuda.empty_cache()
             if book is not None:
                 book.enter(1)
             p, r, inp = pre(layers[1].mhc_attn, s, ctx)
@@ -565,9 +524,7 @@ def transformer_forward(self, x, text, coords, modality, time_features, valid):
 
     if book is not None:
         book.enter("post")
-    restored = chunked_post_adapter(self.post_adapter, hidden, sorted_modality)[
-        ctx.inv_perm
-    ]
+    restored = chunked_post_adapter(self.post_adapter, hidden, sorted_modality)[ctx.inv_perm]
     return parallel.gather_rows(restored)
 
 
@@ -596,9 +553,7 @@ def moe_v10(self, x, ctx):
     routed = self.merge_linear(self.moe_mlp(self.split_linear(z)))
     for sl, sz in slices(ctx.sizes):
         shared = self.shared_down_proj(sw(self.shared_gate_up_proj(z[sl])))
-        specific = self.modality_down_proj(
-            sw(self.modality_gate_up_proj(z[sl], sz)), sz
-        )
+        specific = self.modality_down_proj(sw(self.modality_gate_up_proj(z[sl], sz)), sz)
         routed[sl].add_(shared + specific)
     return routed
 
@@ -639,9 +594,7 @@ def attention(self, x, rope, ctx):
         v = v_raw.view(rows, G, D).index_select(0, ctx.inv_perm)
         del q_raw, k_raw, v_raw, q_normed, k_normed, z
         h, g = H // 4, G // 4
-        packed = torch.cat(
-            (q.view(rows, 4, h, D), k.view(rows, 4, g, D), v.view(rows, 4, g, D)), dim=2
-        )
+        packed = torch.cat((q.view(rows, 4, h, D), k.view(rows, 4, g, D), v.view(rows, 4, g, D)), dim=2)
         del q, k, v
     all_heads = parallel.seq_to_head(packed.flatten(1, 2))
     del packed
@@ -657,6 +610,8 @@ def attention(self, x, rope, ctx):
     del q, k, v
     if len(y) < rows * 4:
         y = F.pad(y, (0, 0, 0, 0, 0, rows * 4 - len(y)))
+    if len(y) != rows * 4:
+        raise ValueError("Incorrect Ulysses output length")
     out = parallel.head_to_seq(y)
     del y
     if fused:

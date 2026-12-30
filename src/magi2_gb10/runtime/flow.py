@@ -6,27 +6,36 @@ from magi2_gb10.runtime.snapshot import feedback
 
 
 @torch.no_grad()
-def run(
-    model, seq, video, audio, first_frame, steps, video_shift, audio_shift, cache, limit
-):
-    if not 0 < limit <= steps == 16 or first_frame is None:
-        raise ValueError("Unexpected diffusion grid or unanchored video")
-    schedule = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
+def run(model, seq, video, audio, first_frame, steps, video_shift, audio_shift, cache, limit, schedule=None):
+    if not 0 < limit <= steps:
+        raise ValueError("Invalid diffusion grid")
+    if schedule is None:
+        schedule = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
+    else:
+        schedule = torch.as_tensor(schedule, dtype=torch.float32, device="cpu")
+        if (
+            schedule.shape != (steps + 1,)
+            or schedule[0] != 1
+            or schedule[-1] != 0
+            or not bool((schedule[:-1] > schedule[1:]).all())
+        ):
+            raise ValueError("Invalid FP32 time grid")
     vt = pipe._shift(schedule, video_shift)
     at = pipe._shift(schedule, audio_shift)
     cache.times = vt.tolist()
     cache.video_rows = seq.V
-    cache.anchor_rows = seq.grid[1] * seq.grid[2]
-    first = first_frame.to(video)
+    first = first_frame.to(video) if first_frame is not None else None
+    cache.anchor_rows = 0 if first is None else seq.grid[1] * seq.grid[2]
 
     def hold(x):
-        return torch.cat((first, x[:, 1:]), 1)
+        return x if first is None else torch.cat((first, x[:, 1:]), 1)
 
     active = used = None
     for i in range(limit):
         video = hold(video)
         ts = vt[i].repeat(video.shape[1])
-        ts[0] = 0.0
+        if first is not None:
+            ts[0] = 0.0
         vv, va = seq.forward(model, video, ts, audio, audio_t=float(at[i]))
         if cache.cfg.enabled:
             row = cache.history[-1]
@@ -38,7 +47,7 @@ def run(
                 raw = vv
                 if used is not None:
                     vv, row["feedback"] = feedback(
-                        active, used, raw, vt, i, cache.cfg.feedback
+                        active, used, raw, vt, i, cache.cfg.feedback, anchored=first is not None
                     )
                     used = None
                 active = raw.clone() if i + 1 in cache.cfg.allowed_steps else None

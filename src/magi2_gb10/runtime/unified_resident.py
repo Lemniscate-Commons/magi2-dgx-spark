@@ -22,14 +22,7 @@ import time
 from types import SimpleNamespace
 
 
-def _clean(torch_mod, dist_mod) -> None:
-    torch_mod.cuda.synchronize()
-    gc.collect()
-    torch_mod.cuda.empty_cache()
-    if hasattr(torch_mod, "accelerator") and hasattr(torch_mod.accelerator, "empty_host_cache"):
-        torch_mod.accelerator.empty_host_cache()
-    dist_mod.barrier()
-    torch_mod.cuda.synchronize()
+from magi2_gb10.runtime.job_spec import _validate_args, queue, resolve_schedule, cleanup_reason
 
 
 def _verify_all(torch_mod, dist_mod, ok: bool, label: str, device) -> None:
@@ -53,46 +46,6 @@ def _save_json(path: Path, obj: object) -> None:
     tmp.replace(path)
 
 
-def resolve_request_spec(args: argparse.Namespace) -> dict:
-    """Resolve JSON request fields plus CLI overrides without requiring GPU imports."""
-    cfg_path = Path(args.config).expanduser().resolve()
-    raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-    resolution = args.resolution or raw.get("resolution", "540p")
-    aspect = args.aspect or raw.get("aspect_ratio", "9:16")
-    seconds = float(args.seconds if args.seconds is not None else raw.get("seconds", 5.0))
-    fps = float(args.fps if args.fps is not None else raw.get("fps", 12.5 if seconds >= 10 else 25.0))
-    seed = int(args.seed if args.seed is not None else raw.get("seed", 121))
-
-    image_raw = args.image
-    if not image_raw:
-        if raw.get("image"):
-            image_raw = raw["image"]
-        elif isinstance(raw.get("images"), dict) and raw["images"].get(aspect):
-            image_raw = raw["images"][aspect]
-
-    image_resolved = None
-    if image_raw:
-        img_path = Path(image_raw).expanduser()
-        if not img_path.is_absolute():
-            repo_root = Path(__file__).resolve().parents[3]
-            cand_repo = (repo_root / img_path).resolve()
-            cand_cfg = (cfg_path.parent / img_path).resolve()
-            img_path = cand_repo if cand_repo.exists() else (cand_cfg if cand_cfg.exists() else cand_repo)
-        image_resolved = str(img_path.resolve())
-
-    return {
-        "config": str(cfg_path),
-        "prompt": raw["prompt"],
-        "reference_groups": raw.get("reference_groups", []),
-        "image": image_resolved,
-        "resolution": resolution,
-        "aspect_ratio": aspect,
-        "seconds": seconds,
-        "fps": fps,
-        "seed": seed,
-    }
-
-
 def _compute_tail_dup(fps: float, native_frames: int, seconds: float, trim_tail_dup: bool, pipe_mod) -> int:
     if trim_tail_dup:
         return 0
@@ -105,8 +58,28 @@ def _compute_tail_dup(fps: float, native_frames: int, seconds: float, trim_tail_
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Single-process resident MAGI-2 inference on 4xGB10")
-    ap.add_argument("--config", required=True, help="JSON request config (prompt, resolution, seconds, etc.)")
+    ap = argparse.ArgumentParser(
+        allow_abbrev=False, description="Single-process resident MAGI-2 inference on 4xGB10"
+    )
+    inputs = ap.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--config", help="Single JSON request")
+    inputs.add_argument("--jobs", help="JSON queue of requests or configuration filenames")
+    ap.add_argument("--no-image", action="store_true", help="Ignore the first frame in the request")
+    ap.add_argument("--geometry", type=int, nargs=3, metavar=("W", "H", "F"))
+    for k in ("width", "height", "frames"):
+        ap.add_argument("--" + k, type=int)
+    ap.add_argument("--steps", type=int, help="Number of full solver intervals (default 16)")
+    ap.add_argument(
+        "--step-schedule", type=float, nargs="+", help="Descending unshifted times including 1 and 0"
+    )
+    ap.add_argument("--tail-sage", type=int, choices=(0, 36))
+    ap.add_argument("--router", choices=("base", "ieee"))
+    ap.add_argument("--router-tile", type=int, choices=(1, 2, 4, 8, 16, 32), default=8)
+    ap.add_argument(
+        "--save-artifacts",
+        action="store_true",
+        help="Save conditioning, latents and uncompressed RGB and PCM on rank zero",
+    )
     ap.add_argument(
         "--image", default=None, help="First-frame PNG/JPG path (overrides config image/images[aspect])"
     )
@@ -124,9 +97,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--no-shard-dense", dest="shard_dense", action="store_false")
     ap.add_argument("--split-dtype", choices=("bf16", "mxfp8"), default="bf16")
-    ap.add_argument("--profile", choices=("v1.1", "v1.0"), default="v1.1")
+    ap.add_argument("--profile", choices=("v1.2", "v1.1", "v1.0"), default="v1.2")
     ap.add_argument("--attn-backend", choices=("sage", "bf16"), default=None)
-    ap.add_argument("--sparse-backend", choices=("c1", "bf16"), default=None)
+    ap.add_argument("--sparse-backend", choices=("a", "c1", "bf16"), default=None)
     keep = ap.add_mutually_exclusive_group()
     keep.add_argument(
         "--keep-frac",
@@ -135,7 +108,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Requested fraction, raised when mandatory coverage needs more blocks",
     )
     keep.add_argument("--no-sparse", action="store_true", help="Force dense BF16 on every attention layer")
-    ap.add_argument("--exact-steps", type=int, nargs="+", default=[0, 1, 15])
+    ap.add_argument("--exact-steps", type=int, nargs="+", default=None)
     ap.add_argument(
         "--probe-start",
         type=int,
@@ -147,9 +120,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Verify actual per-head selections at the first sparse layer 2",
     )
-    ap.add_argument(
-        "--dense-steps", "--dense", dest="dense_steps", type=int, nargs="+", default=[0, 1, 2, 3, 15]
-    )
+    ap.add_argument("--dense-steps", "--dense", dest="dense_steps", type=int, nargs="+", default=None)
     refs = ap.add_mutually_exclusive_group()
     refs.add_argument("--protect-all-refs", action="store_true")
     refs.add_argument(
@@ -166,7 +137,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Allowed isolated MagCache skip steps (empty disables)",
     )
     ap.add_argument("--cache-thresh", type=float, default=0.11)
-    ap.add_argument("--limit", type=int, default=16, help="Number of denoising steps to execute (1..16)")
+    ap.add_argument("--limit", type=int, help="Execute a prefix or measured probe window")
     ap.add_argument(
         "--decode-probe",
         action="store_true",
@@ -195,58 +166,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--dry-run", action="store_true", default=False)
     args = ap.parse_args(argv)
-    legacy = args.profile == "v1.0"
-    if args.no_sparse:
-        args.keep_frac = 1.0
-    if args.keep_frac == 1.0:
-        args.attn_backend = args.sparse_backend = "bf16"
-    if args.attn_backend is None:
-        args.attn_backend = "bf16" if legacy else "sage"
-    if args.sparse_backend is None:
-        args.sparse_backend = "bf16" if legacy else "c1"
-    if args.protect_id_refs is None:
-        args.protect_id_refs = not legacy and not args.protect_all_refs and args.keep_frac < 1.0
-    if args.cache_steps is None:
-        args.cache_steps = [6, 8, 10, 12] if legacy else [6, 8, 10]
-    if legacy and (args.protect_id_refs or args.attn_backend != "bf16" or args.sparse_backend != "bf16"):
-        ap.error("The v1.0 profile requires the original BF16 attention policy")
-    return args
-
-
-def _validate_args(args: argparse.Namespace, spec: dict) -> None:
-    if not (0.0 < args.keep_frac <= 1.0):
-        raise ValueError("--keep-frac must be in (0, 1]")
-    if not (1 <= args.limit <= 16):
-        raise ValueError("--limit must be in [1, 16]")
-    if args.probe_start < 0 or (args.probe_start and args.probe_start + args.limit >= 16):
-        raise ValueError("A probe window must end before the complete sixteen-step run")
-    for label, values in [
-        ("exact", args.exact_steps),
-        ("dense", args.dense_steps),
-        ("cache", args.cache_steps),
-    ]:
-        if len(set(values)) != len(values) or not set(values).issubset(range(16)):
-            raise ValueError(f"Invalid or duplicate {label} step")
-    if args.limit == 16 and not {0, 1, 15}.issubset(args.dense_steps):
-        raise ValueError("Full runs require dense steps 0, 1 and 15")
-    if args.profile == "v1.1" and not {0, 1, 15}.issubset(args.exact_steps):
-        raise ValueError("Preserve exact steps 0, 1 and 15 on the v1.1 dense path")
-    if not 0 <= args.cache_thresh < 1:
-        raise ValueError("Cache threshold must be in [0,1)")
-    if args.profile == "v1.1" and not set(args.cache_steps).issubset({6, 8, 10}):
-        raise ValueError("Only isolated cache steps 6, 8 and 10 passed the v1.1 policy")
-    if args.profile == "v1.0" and (
-        len(args.cache_steps) > 4 or not set(args.cache_steps).issubset(range(4, 14))
-    ):
-        raise ValueError("Use at most four isolated middle skips in v1.0")
-    if args.shard_dense and args.split_dtype != "bf16":
-        raise ValueError("--shard-dense requires --split-dtype bf16")
-    if any(i in args.dense_steps for i in args.cache_steps):
-        raise ValueError("Protected dense steps cannot also be in --cache-steps")
-    if any(i + 1 in args.cache_steps for i in args.cache_steps):
-        raise ValueError("Consecutive skips are disallowed in --cache-steps")
-    if not spec["image"]:
-        raise ValueError("I2AV anchor image is required (--image or config image/images[aspect])")
+    if args.image and args.no_image:
+        ap.error("Choose one of --image and --no-image")
+    return resolve_schedule(args)
 
 
 def _load_runtime_deps() -> dict:
@@ -272,7 +194,8 @@ def _load_runtime_deps() -> dict:
         encode_media_encoder_only,
         encode_text_streaming_tp4,
     )
-    from magi2_gb10.runtime.telemetry import Trace
+    from magi2_gb10.runtime.telemetry import Trace, snap
+    from magi2_gb10.runtime.process_info import bound_nccl, prepare, usage
     from inference.infra import parallel
     from inference.pipeline import pipeline as pipe
 
@@ -297,466 +220,714 @@ def _load_runtime_deps() -> dict:
         "encode_media_encoder_only": encode_media_encoder_only,
         "encode_text_streaming_tp4": encode_text_streaming_tp4,
         "Trace": Trace,
+        "snap": snap,
+        "prepare": prepare,
+        "usage": usage,
+        "bound_nccl": bound_nccl,
         "parallel": parallel,
         "pipe": pipe,
     }
 
 
-def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
-    """Execute the single-process resident pipeline (testable with injected deps)."""
-    spec = resolve_request_spec(args)
-    _validate_args(args, spec)
-    out_dir = Path(args.run_dir).expanduser().resolve()
-
-    if args.dry_run:
-        summary = {
-            "mode": "unified_resident",
-            "profile": args.profile,
-            "attn_backend": args.attn_backend,
-            "sparse_backend": args.sparse_backend,
-            "exact_steps": args.exact_steps,
-            "protect_id_refs": args.protect_id_refs,
-            "probe_start": args.probe_start,
-            "measured_indices": list(range(args.probe_start, args.probe_start + args.limit)),
-            "audit_selection": args.audit_selection,
-            "config": spec["config"],
-            "image": spec["image"],
-            "run_dir": str(out_dir),
-            "resolution": spec["resolution"],
-            "aspect": spec["aspect_ratio"],
-            "seconds": spec["seconds"],
-            "fps": spec["fps"],
-            "seed": spec["seed"],
-            "shard_dense": args.shard_dense,
-            "split_dtype": args.split_dtype,
-            "keep_frac": args.keep_frac,
-            "dense_steps": list(args.dense_steps),
-            "protect_all_refs": args.protect_all_refs,
-            "cache_steps": list(args.cache_steps),
-            "cache_thresh": args.cache_thresh,
-            "limit": args.limit,
-            "decode_probe": args.decode_probe,
-            "trim_tail_dup": args.trim_tail_dup,
-            "replace_frame0": args.replace_frame0,
-        }
-        print(json.dumps(summary, indent=2))
-        return summary
-
-    if int(os.environ.get("WORLD_SIZE", "0")) != 4:
-        raise RuntimeError("unified_resident requires WORLD_SIZE=4 across four GB10 nodes")
-
-    d = _load_runtime_deps() if deps is None else deps
-    np = d["np"]
-    Image = d["Image"]
-    torch = d["torch"]
-    dist = d["dist"]
-    root = d["MODEL"]
-    sm = d["sm"]
-    cx7_ring = d["cx7_ring"]
-    flow = d["flow"]
-    stream_load = d["stream_load"]
-    MagCacheConfig = d["MagCacheConfig"]
-    MagCacheState = d["MagCacheState"]
-    SparseConfig = d["SparseConfig"]
-    SparsePlan = d["SparsePlan"]
-    geometry = d["geometry"]
-    mux = d["mux"]
-    decode_video_sp4 = d["decode_video_sp4"]
-    StepProfile = d["StepProfile"]
-    encode_media_encoder_only = d["encode_media_encoder_only"]
-    encode_text_streaming_tp4 = d["encode_text_streaming_tp4"]
-    Trace = d["Trace"]
-    parallel = d["parallel"]
-    pipe = d["pipe"]
-
-    torch.cuda.set_device(0)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    cx7_ring.install(parallel)
-    if not dist.is_initialized():
-        dist.init_process_group(backend="nccl", device_id=torch.device("cuda:0"))
-    device = parallel.init_distributed()
-    rank = parallel.rank()
-    if (
-        deps is None
-        and args.attn_backend == "sage"
-        and any(i < args.probe_start + args.limit and i not in args.exact_steps for i in args.dense_steps)
-    ):
-        # Check the called API before loading the persistent weights. All ranks
-        # must participate even if only one installation is incomplete.
-        try:
-            from sageattention import sageattn_qk_int8_pv_fp8_cuda
-
-            present = callable(sageattn_qk_int8_pv_fp8_cuda)
-        except Exception as exc:
-            print(f"SageAttention import failed on rank {rank}: {exc}", flush=True)
-            present = False
-        try:
-            _verify_all(torch, dist, present, "Install SageAttention 2.2.0 or choose --profile v1.0", device)
-        except Exception:
-            dist.destroy_process_group()
-            raise
-
-    # Refuse reusing an existing non-empty run directory and verify rank-0 anchor before loading 69 GiB.
-    dir_ok = not (out_dir.exists() and any(out_dir.iterdir()))
-    _verify_all(torch, dist, dir_ok, f"Refusing to reuse non-empty run directory: {out_dir}", device)
-    img_ok = True if rank != 0 else Path(spec["image"]).is_file()
-    _verify_all(torch, dist, img_ok, f"Missing first-frame anchor image on rank 0: {spec['image']}", device)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    ec = sm.load_config(str(root / f"ep4_ready/rank{rank}/base/config.json")).evaluation_config
-    trace = Trace(rank, path=out_dir / f"uma-rank{rank}.json")
-
-    def _check_swap(stage_name: str) -> None:
-        if args.allow_swap:
-            return
-        no_swap = trace.job["hot_idle"]["pswpout"] == trace.data["initial"]["pswpout"]
-        _verify_all(torch, dist, no_swap, f"Host swap-out detected during {stage_name}", device)
-
-    try:
-        # 1. Load persistent resident DiT once and bind fused sharded forward.
-        trace.begin("load")
-        stream_load.advise_magi(root)
-        net = sm.load(
-            root / f"ep4_ready/rank{rank}",
-            rank,
-            args.split_dtype,
-            "w4a16",
-            False,
-            device,
-            dense_mxfp8=False,
-            local_router=True,
-            fused=True,
-            indirect=True,
-            shard_dense=args.shard_dense,
-        )
-        net.fast_norm = args.profile == "v1.1"
-        for expert in net.modules():
-            if isinstance(expert, sm.EP):
-                expert.legacy = not net.fast_norm
-        net.forward = sm.p0.transformer_forward.__get__(net)
-        _clean(torch, dist)
-        trace.end()
-        trace.idle()
-        _check_swap("load")
-        fp_load = _fingerprint(net)
-
-        # 2. Same-process Stage A: 2-layer streaming BF16 Qwen3.5-27B TP-4 + encoder-only Wan2.2 VAE
-        trace.begin("stage_a")
-        req = None
-        if rank == 0:
-            groups = pipe.parse_groups(json.dumps(spec["reference_groups"]))
-            req = pipe.Request(
-                prompt=spec["prompt"],
-                image=spec["image"],
-                reference_groups=groups,
-                seconds=spec["seconds"],
-                resolution=spec["resolution"],
-                aspect_ratio=spec["aspect_ratio"],
-                fps=spec["fps"],
-                seed=spec["seed"],
-                enhance_prompt=False,
+def _summary(args, name, spec, output):
+    return dict(
+        mode="unified_resident",
+        id=name,
+        profile=args.profile,
+        config=spec["config"],
+        image=spec["image"],
+        run_dir=str(output),
+        reference_count=len(spec["reference_groups"]),
+        enhance_prompt=False,
+        effective_protection=bool(args.protect_id_refs and spec["reference_groups"]),
+        resolution=spec["resolution"],
+        aspect=spec["aspect_ratio"],
+        width=spec["width"],
+        height=spec["height"],
+        frames=spec["frames"],
+        seconds=spec["seconds"],
+        fps=spec["fps"],
+        seed=spec["seed"],
+        steps=args.steps,
+        step_schedule=args.step_schedule,
+        measured_indices=list(range(args.probe_start, args.probe_start + args.limit)),
+        **{
+            k: getattr(args, k)
+            for k in (
+                "shard_dense",
+                "split_dtype",
+                "keep_frac",
+                "attn_backend",
+                "sparse_backend",
+                "router",
+                "router_tile",
+                "tail_sage",
+                "dense_steps",
+                "exact_steps",
+                "cache_steps",
+                "cache_thresh",
+                "protect_id_refs",
+                "protect_all_refs",
+                "limit",
+                "probe_start",
+                "audit_selection",
+                "decode_probe",
+                "trim_tail_dup",
+                "replace_frame0",
+                "save_artifacts",
             )
-        text, a_stats = encode_text_streaming_tp4(
-            pipe,
+        },
+    )
+
+
+def _digest(torch, tensor):
+    return tensor.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
+
+
+class ResidentRun:
+    """One process group and model. Per-request tensors stay in nested call frames."""
+
+    def __init__(self, args, deps, root):
+        self.args = args
+        self.d = SimpleNamespace(**deps)
+        self.root = root
+        self.torch = self.d.torch
+        self.dist = self.d.dist
+        self.device = self.d.parallel.init_distributed()
+        self.rank = self.d.parallel.rank()
+        self.weights = None
+        self.load_count = 0
+        self.checkpoints = []
+        self.events = []
+
+    def verify(self, ok, message):
+        _verify_all(self.torch, self.dist, ok, message, self.device)
+
+    def consensus(self, value, message):
+        peers = [None] * 4
+        self.dist.all_gather_object(peers, value)
+        if len(set(peers)) != 1:
+            raise RuntimeError(message)
+
+    def primary(self, fn, label):
+        """Propagate failures from non-collective rank-zero work before the next collective."""
+        err = None
+        result = None
+        if self.rank == 0:
+            try:
+                result = fn()
+            except Exception as exc:
+                err = exc
+        try:
+            self.verify(err is None, label)
+        except RuntimeError as failed:
+            if err is not None:
+                raise failed from err
+            raise
+        return result
+
+    def check_queue(self, jobs):
+        opts = {k: v for k, v in vars(self.args).items() if k not in ("jobs", "config", "run_dir", "image")}
+        # Paths may be local to rank zero. Other ranks only need the same
+        # work order, sampling inputs, and media *layout*.
+        shape = []
+        for name, req in jobs:
+            fields = {k: v for k, v in req.items() if k not in ("config", "image", "reference_groups")}
+            shape.append((name, fields, bool(req["image"]), [sorted(g) for g in req["reference_groups"]]))
+        signature = hashlib.sha256(json.dumps([opts, shape], sort_keys=True).encode()).hexdigest()
+        self.consensus(signature, "Request or execution policy differs across ranks")
+
+        # Rank zero alone reads media. Resolve the manifest before the model load.
+        def prepare():
+            prepared = []
+            for name, spec in jobs:
+                for path in [spec["image"], *(p for ref in spec["reference_groups"] for p in ref.values())]:
+                    if path and not Path(path).is_file():
+                        raise FileNotFoundError(path)
+                groups = self.d.pipe.parse_groups(json.dumps(spec["reference_groups"]))
+                prepared.append(
+                    self.d.pipe.Request(
+                        prompt=spec["prompt"],
+                        image=spec["image"],
+                        reference_groups=groups,
+                        seconds=spec["seconds"],
+                        resolution=spec["resolution"],
+                        aspect_ratio=spec["aspect_ratio"],
+                        fps=spec["fps"],
+                        seed=spec["seed"],
+                        enhance_prompt=False,
+                    )
+                )
+            return prepared
+
+        requests = self.primary(prepare, "Invalid rank-zero media")
+        self.verify(
+            not (self.root.exists() and any(self.root.iterdir())),
+            "Refusing to reuse a non-empty run directory",
+        )
+        self.root.mkdir(exist_ok=True, parents=True)
+        return requests
+
+    def _collect(self):
+        self.torch.cuda.synchronize()
+        gc.collect()
+        accel = getattr(self.torch, "accelerator", None)
+        if accel is not None and hasattr(accel, "empty_host_cache"):
+            accel.empty_host_cache()
+        self.dist.barrier()
+        self.torch.cuda.synchronize()
+
+    def _release(self, point, reason, available):
+        start = time.perf_counter()
+        before = self.torch.cuda.memory_reserved()
+        self.torch.cuda.empty_cache()
+        self.events.append(
+            dict(
+                point=point,
+                reason=reason,
+                available_kib=available,
+                bytes_before=before,
+                bytes_after=self.torch.cuda.memory_reserved(),
+                wall_s=time.perf_counter() - start,
+            )
+        )
+
+    def _phase(self, name, work):
+        self.dist.barrier()
+        trace = self.trace
+        trace.begin(name)
+        try:
+            value = work()
+            self.torch.cuda.synchronize()
+            self.dist.barrier()
+        except Exception:
+            trace.end()
+            trace.data["failed_phase"] = trace.job
+            trace.flush()
+            raise
+        trace.end()
+        self._collect()
+        if name == "stage_c":
+            self._release("post_stage_c", "phase", self.d.usage()[0])
+            self.dist.barrier()
+        trace.idle()
+        if not self.args.allow_swap:
+            self.verify(trace.job["hot_idle"]["pswpout"] == self.start_pages, "Host swap-out in " + name)
+        if self.weights is not None:
+            self.verify(self.fingerprint() == self.weights, "Resident model changed in " + name)
+        return value
+
+    def fingerprint(self):
+        model = self.net
+        book = getattr(model, "_shard_book", None)
+        scratch = getattr(book, "scratch", None)
+        owned = _fingerprint(model)
+        return owned if scratch is None else (*owned, (scratch.data_ptr(), scratch.nbytes))
+
+    def checkpoint(self, label):
+        snap = self.d.snap()
+        current = self.fingerprint()
+        growth = snap["allocated"] - self.anchor
+        ok = self.weights == current and self.load_count == 1
+        record = dict(
+            label=label,
+            pid=os.getpid(),
+            rank=self.rank,
+            load_count=self.load_count,
+            weight_storage_count=len(current),
+            weights_unchanged=ok,
+            pointer_sha256=hashlib.sha256(repr(current).encode()).hexdigest(),
+            allocated_post_load=self.anchor,
+            resident_growth_bytes=growth,
+            **snap,
+        )
+        self.checkpoints.append(record)
+        _save_json(self.root / f"residency-rank{self.rank}.json", self.checkpoints)
+        self.verify(ok and growth == 0, "Resident tensors changed after " + label)
+        if not self.args.allow_swap:
+            self.verify(snap["pswpout"] == self.start_pages, "Host swap-out after " + label)
+        print("RESIDENT", label, self.rank, growth, flush=True)
+
+    def load(self):
+        d = self.d
+        args = self.args
+        self.trace = d.Trace(self.rank, path=self.root / f"load-rank{self.rank}.json")
+        self.start_pages = self.trace.data["initial"]["pswpout"]
+        self.trace.data["versions"] = d.versions
+        self.trace.data["allocator"] = os.environ.get("PYTORCH_ALLOC_CONF")
+        self.trace.data["cache_paths"] = {
+            k: os.environ.get(k)
+            for k in ("TRITON_CACHE_DIR", "CUDA_CACHE_PATH", "TORCH_HOME", "TORCHINDUCTOR_CACHE_DIR")
+        }
+        self.trace.data["package"] = str(Path(__file__).resolve())
+        self.trace.data["workspace"] = d.prepare(self.torch, d.sm, args.profile == "v1.2")
+        self._collect()
+        pack = d.MODEL / f"ep4_ready/rank{self.rank}"
+        self.ec = d.sm.load_config(str(pack / "base/config.json")).evaluation_config
+
+        def construct():
+            self.load_count += 1
+            d.stream_load.advise_magi(d.MODEL)
+            net = d.sm.load(
+                pack,
+                self.rank,
+                args.split_dtype,
+                "w4a16",
+                False,
+                self.device,
+                dense_mxfp8=False,
+                local_router=True,
+                fused=True,
+                indirect=True,
+                shard_dense=args.shard_dense,
+            )
+            net.fast_norm = args.profile != "v1.0"
+            for module in net.modules():
+                if isinstance(module, d.sm.EP):
+                    module.legacy = not net.fast_norm
+                    module.router_kind = args.router
+                    module.router_tile = args.router_tile
+                if isinstance(module, d.sm.MX):
+                    module.single_out = args.profile == "v1.2"
+            net.forward = d.sm.p0.transformer_forward.__get__(net)
+            return net
+
+        self.net = self._phase("load", construct)
+        self.weights = self.fingerprint()
+        self.anchor = self.trace.job["hot_idle"]["allocated"]
+        self.trace.data["io"] = d.stream_load.streamed
+        self.trace.data["weight_and_scratch_bytes"] = sum(s for _, s in self.weights)
+        self.trace.flush()
+        self.checkpoint("post_load")
+
+    def encode(self, req, spec, out):
+        d = self.d
+        text, stats = d.encode_text_streaming_tp4(
+            d.pipe,
             req.prompt if req else "",
             req.reference_groups if req else [],
-            rank,
-            device,
-            root=root,
+            self.rank,
+            self.device,
+            root=d.MODEL,
         )
-        cond = None
-        if rank == 0:
-            t_m = time.perf_counter()
-            cond = encode_media_encoder_only(pipe, req, text, device, root=root)
-            a_stats["media_s"] = round(time.perf_counter() - t_m, 3)
-            _save_json(out_dir / "stage_a.json", a_stats)
-        del text
-        cond = parallel.broadcast_object(cond)
-        _clean(torch, dist)
-        trace.end()
-        trace.idle()
-        _check_swap("stage_a")
-        if _fingerprint(net) != fp_load:
-            raise RuntimeError("Resident DiT parameter pointers changed during Stage A")
+        text_sha = hashlib.sha256(_digest(self.torch, text)).hexdigest()
+        self.consensus(text_sha, "Text mismatch across ranks")
 
-        # 3. Same-process Stage B: 16-step denoising with multimodal-protected sparse attention + MagCache
-        policy = SparseConfig(
-            enabled=args.keep_frac < 1.0,
+        def media():
+            ts = time.perf_counter()
+            size = {"size": (spec["width"], spec["height"])} if spec["width"] else {}
+            pkg = d.encode_media_encoder_only(d.pipe, req, text, self.device, root=d.MODEL, **size)
+            if (pkg["first_frame"] is None) != (req.image is None):
+                raise RuntimeError("Unexpected first-frame conditioning")
+            stats.update(
+                media_s=time.perf_counter() - ts,
+                text_sha256=text_sha,
+                prompt_sha256=hashlib.sha256(req.prompt.encode()).hexdigest(),
+                references=len(req.reference_groups),
+                anchored=req.image is not None,
+            )
+            _save_json(out / "stage_a.json", stats)
+            if self.args.save_artifacts:
+                self.torch.save(pkg, out / "cond_opt.pt")
+            return pkg
+
+        cond = self.primary(media, "Condition encoding failed")
+        return d.parallel.broadcast_object(cond)
+
+    def denoise(self, cond, spec, out):
+        args, d, t = self.args, self.d, self.torch
+        stop = args.probe_start + args.limit
+        enabled = args.keep_frac < 1.0
+        policy = d.SparseConfig(
+            enabled=enabled,
             keep_frac=args.keep_frac,
             dense_steps=tuple(args.dense_steps),
             protect_all_refs=args.protect_all_refs,
-            protect_id_refs=args.protect_id_refs,
+            protect_id_refs=args.protect_id_refs and bool(spec["reference_groups"]),
             backend=args.attn_backend,
             sparse_backend=args.sparse_backend,
             exact_steps=tuple(args.exact_steps),
+            steps=args.steps,
+            tail_sage=args.tail_sage,
         )
-        stop = args.probe_start + args.limit
-        # Never finish a partial probe on a replay with pending feedback.
-        cache_steps = tuple(step for step in args.cache_steps if step + 1 < stop)
-        cache_cfg = MagCacheConfig(
-            enabled=bool(cache_steps) or args.limit < 16,
-            pressure_test=args.limit < 16,
+        skips = tuple(i for i in args.cache_steps if i + 1 < stop)
+        cfg = d.MagCacheConfig(
+            enabled=bool(skips) or args.limit < args.steps,
+            pressure_test=args.limit < args.steps,
             thresh=args.cache_thresh,
-            max_skips=min(4, len(cache_steps)),
-            allowed_steps=cache_steps,
+            max_skips=len(skips),
+            steps=args.steps,
+            protected_steps=tuple(i for i in range(args.steps) if i not in skips),
+            allowed_steps=skips,
         )
-        geom_args = SimpleNamespace(
-            resolution=cond["request"]["resolution"],
-            aspect=cond["request"]["aspect_ratio"],
-            fps=float(cond["request"]["fps"]),
-            seconds=float(cond["request"]["seconds"]),
-            seed=int(cond["request"]["seed"]),
+        params = SimpleNamespace(
+            resolution=spec["resolution"],
+            aspect=spec["aspect_ratio"],
+            fps=spec["fps"],
+            seconds=spec["seconds"],
+            seed=spec["seed"],
+            frames=spec["frames"],
+            size=(spec["width"], spec["height"]) if spec["width"] else None,
         )
-        trace.begin("stage_b")
-        seq, video, audio = geometry(cond, ec, geom_args, device)
-        plan = SparsePlan.from_sequence(seq, policy)
+        seq, video, audio = d.geometry(cond, self.ec, params, self.device)
+        plan = d.SparsePlan.from_sequence(seq, policy)
+        if plan.valid > 2**18 and args.profile == "v1.2":
+            raise ValueError("v1.2 attention supports at most 262144 valid tokens including references")
         plan.audit_selection = args.audit_selection and plan.cfg.enabled
-        first = cond["first_frame"].to(device)
-        if first.shape != video[:, :1].shape:
-            raise ValueError("First-frame latent shape mismatch")
-        cache = MagCacheState(cache_cfg)
-        net._magcache = cache if cache_cfg.enabled else None
-        net._sparse_plan = plan
-        ep = [m for m in net.modules() if isinstance(m, sm.EP)]
-        if len(ep) != 36:
-            raise RuntimeError(f"Expected 36 EP MoE modules, found {len(ep)}")
-        profile = StepProfile(net, parallel, sm.mag)
-
-        step_records = []
-        t0 = time.perf_counter()
-
-        def _timed_net(*fa, **fkw):
-            idx = len(step_records)
-            if idx and geom_args.resolution == "720p":
-                torch.cuda.empty_cache()
-            plan.step = cache.step = idx
-            plan.calls.clear()
-            plan.bounded_calls.clear()
-            for m in ep:
-                m.step = idx
-            s_t0 = time.perf_counter()
-            out = net(*fa, **fkw)
-            _verify_all(torch, dist, bool(torch.isfinite(out).all().item()), "Nonfinite velocity", device)
-            torch.cuda.synchronize()
-            el = time.perf_counter() - s_t0
-            metrics = profile.report()
-            skip = bool(cache_cfg.enabled and cache.history and cache.history[-1]["skipped"])
-            book = getattr(net, "_shard_book", None)
-            if book is not None:
-                metrics.update(book.timings(skip))
-                metrics["activation_comm_ms"] = metrics["comm_ms"]
-                metrics["comm_ms"] += metrics["weight_gather_ms"]
-            expected_calls = 2 if skip else 40
-            if (
-                metrics.get("attention_calls") != expected_calls
-                or metrics.get("flash_calls") != expected_calls
-            ):
-                raise RuntimeError(f"Unexpected attention call count on step {idx}: {metrics}")
-            expected_layers = [0, 39] if skip else list(range(40))
-            if [layer for layer, _ in plan.calls] != expected_layers:
-                raise RuntimeError("Unexpected attention layer order")
-            kinds = dict(Counter(kind for _, kind in plan.calls))
-            protected = [k for k, kind in plan.calls if kind == "dense_bf16"]
-            if kinds.get("dense_sage") and (skip or kinds["dense_sage"] != 36 or protected != [0, 1, 38, 39]):
-                raise RuntimeError("Sage reached an unapproved layer")
-            if (
-                not skip
-                and args.attn_backend == "sage"
-                and plan.cfg.enabled
-                and idx in args.dense_steps
-                and idx not in args.exact_steps
-            ):
-                if kinds != {"dense_sage": 36, "dense_bf16": 4}:
-                    raise RuntimeError("Incomplete Sage dense-layer coverage")
-            if len(plan.bounded_calls) != kinds.get("sparse_c1", 0):
-                raise RuntimeError("Missing sparse range check")
-            rec = {
-                "step": idx,
-                "measured": idx >= args.probe_start,
-                "attention_kinds": kinds,
-                "protected_layers": protected,
-                "bounded_calls": plan.bounded_calls.copy(),
-                "elapsed_s": el,
-                "skipped": skip,
-                "sparse": bool(plan.is_sparse_step()),
-                **metrics,
-            }
-            step_records.append(rec)
-            if rank == 0:
-                print(
-                    f"STEP {idx + 1} {el:.3f} s sparse={rec['sparse']} skip={rec['skipped']}",
-                    flush=True,
-                )
-            return out
-
-        try:
-            video, audio = flow.run(
-                _timed_net,
-                seq,
-                video=video,
-                audio=audio,
-                first_frame=first,
-                steps=16,
-                video_shift=ec.shift,
-                audio_shift=ec.audio_shift,
-                cache=cache,
-                limit=stop,
-            )
-            torch.cuda.synchronize()
-            denoise_s = time.perf_counter() - t0
-            first_exact = bool(torch.equal(video[:, :1], first.to(video)))
-            finite_ok = bool(torch.isfinite(video).all() and torch.isfinite(audio).all())
-            _verify_all(
-                torch,
-                dist,
-                len(step_records) == stop and first_exact and finite_ok,
-                "Invalid final latents",
-                device,
-            )
-            video_cpu = video.detach().cpu()
-            audio_cpu = audio.detach().cpu()
-            h = hashlib.sha256()
-            components = {}
-            for label, tensor in (("video", video_cpu), ("audio", audio_cpu)):
-                payload = tensor.contiguous().view(torch.uint8).numpy().tobytes()
-                h.update(payload)
-                components[label + "_sha256"] = hashlib.sha256(payload).hexdigest()
-                del payload
-            latents_sha256 = h.hexdigest()
-            digests = [None] * 4
-            dist.all_gather_object(digests, latents_sha256)
-            if len(set(digests)) != 1:
-                raise RuntimeError(f"Divergent final latents across ranks: {digests}")
-        finally:
-            profile.close()
-            net._magcache = None
-            net._sparse_plan = None
-            cache.free()
-
-        selection = plan.measured_selection
+        plan.padded_output = args.profile == "v1.2"
+        plan.fused_rotation = args.profile == "v1.2"
         layout = dict(
             valid=plan.valid,
+            total=seq.total,
+            V=plan.V,
+            A=plan.A,
+            L=plan.L,
+            grid=seq.grid,
+            ref_spans=plan.ref_spans,
+            ref_blocks=plan.ref_count,
             identity_blocks=plan.identity_blocks,
             max_mandatory=plan.max_mandatory,
             required=plan.required,
             k_sel=plan.k_sel,
+            nbN=plan.nbN,
+            requested_blocks=round(plan.nbN * args.keep_frac),
+            clamped=plan.k_sel > round(plan.nbN * args.keep_frac),
+            effective_fraction=plan.k_sel / plan.nbN,
+            mask_sha256=hashlib.sha256(plan.mandatory_mask.cpu().numpy().tobytes()).hexdigest(),
         )
-        video_r0 = video_cpu if rank == 0 else None
-        audio_r0 = audio_cpu if rank == 0 else None
-        del video, audio, video_cpu, audio_cpu, first, seq
-        plan = cache = None
-        _clean(torch, dist)
-        trace.end()
-        trace.idle()
-        _check_swap("stage_b")
-        hot_after_b = trace.job["hot_idle"]["allocated"]
+        print("LAYOUT", json.dumps(layout), flush=True)
+        _save_json(out / f"geometry-rank{self.rank}.json", layout)
+        first = cond["first_frame"]
+        if first is not None:
+            first = first.to(self.device)
+            if first.shape != video[:, :1].shape:
+                raise ValueError("First-frame latent shape mismatch")
+        cache = d.MagCacheState(cfg)
+        net = self.net
+        experts = [m for m in net.modules() if isinstance(m, d.sm.EP)]
+        if len(experts) != 36:
+            raise RuntimeError("Expected 36 EP layers")
+        profile = d.StepProfile(net, d.parallel, d.sm.mag)
+        net._magcache = cache if cfg.enabled else None
+        net._sparse_plan = plan
+        records = []
+        t.cuda.synchronize()
+        self.dist.barrier()
+        start = last = time.perf_counter()
 
-        if _fingerprint(net) != fp_load:
-            raise RuntimeError("Resident DiT parameter pointers changed during Stage B")
+        def evaluate(*a, **kw):
+            nonlocal last
+            i = len(records)
+            available, pages = d.usage()
+            reason = cleanup_reason(i, args.steps, available)
+            if reason:
+                self._release(i, reason, available)
+            plan.step = cache.step = i
+            plan.calls.clear()
+            plan.bounded_calls.clear()
+            plan.device_bounds.clear()
+            for m in experts:
+                m.step = i
+            before = time.perf_counter()
+            pred = net(*a, **kw)
+            good = t.isfinite(pred).all()
+            bounds = None
+            if plan.device_bounds:
+                bounds = t.stack(plan.device_bounds)
+                good = good & (bounds <= 76).all()
+            self.verify(
+                bool(good.item()) and (args.allow_swap or pages == self.start_pages),
+                "Invalid velocity, sparse bound or swap-out",
+            )
+            t.cuda.synchronize()
+            now = time.perf_counter()
+            marks = profile.report()
+            skipped = bool(cache.history and cache.history[-1]["skipped"])
+            book = getattr(net, "_shard_book", None)
+            if book is not None:
+                marks.update(book.timings(skipped))
+                marks["activation_comm_ms"] = marks["comm_ms"]
+                marks["comm_ms"] += marks["weight_gather_ms"]
+            layers = [0, 39] if skipped else list(range(40))
+            if marks["attention_calls"] != len(layers) or marks["flash_calls"] != len(layers):
+                raise RuntimeError("Unexpected attention call count")
+            sparse = plan.is_sparse_step()
+            if plan.calls != [(layer, plan.cfg.route(i, layer, sparse)) for layer in layers]:
+                raise RuntimeError("Unexpected attention dispatch")
+            kinds = dict(Counter(kind for _, kind in plan.calls))
+            if len(plan.bounded_calls) != kinds.get("sparse_c1", 0) or len(plan.device_bounds) != kinds.get(
+                "sparse_a", 0
+            ):
+                raise RuntimeError("Missing sparse range checks")
+            if bounds is not None:
+                marks["bound_max"] = float(bounds.max())
+                marks["bound_layers"] = len(plan.device_bounds)
+            records.append(
+                dict(
+                    step=i,
+                    measured=i >= args.probe_start,
+                    attention_kinds=kinds,
+                    protected_layers=[layer for layer, kind in plan.calls if kind == "dense_bf16"],
+                    bounded_calls=plan.bounded_calls.copy(),
+                    elapsed_s=now - last,
+                    forward_s=now - before,
+                    timestamp_ns=time.time_ns(),
+                    skipped=skipped,
+                    sparse=bool(sparse),
+                    selected_blocks=plan.k_sel if sparse else plan.nbN,
+                    total_blocks=plan.nbN,
+                    trim_reason=reason,
+                    mem=d.snap(),
+                    **marks,
+                )
+            )
+            print(
+                "STEP",
+                i + 1,
+                round(now - last, 3),
+                "s",
+                kinds,
+                "skip",
+                skipped,
+                "cleanup",
+                reason,
+                flush=True,
+            )
+            _save_json(out / f"steps-rank{self.rank}.json", records)
+            last = time.perf_counter()
+            return pred
 
-        timings_payload = {
-            "denoise_s": denoise_s,
-            "profile": args.profile,
-            "layout": layout,
-            "selection_audit": selection,
-            "finite": finite_ok,
-            "probe_start": args.probe_start,
-            "total_model_evaluations": stop,
-            "measured_indices": [x["step"] for x in step_records if x["measured"]],
-            "measured_forward_s": sum(x["elapsed_s"] for x in step_records if x["measured"]),
+        try:
+            video, audio = d.flow.run(
+                evaluate,
+                seq,
+                video=video,
+                audio=audio,
+                first_frame=first,
+                steps=args.steps,
+                video_shift=self.ec.shift,
+                audio_shift=self.ec.audio_shift,
+                cache=cache,
+                limit=stop,
+                schedule=args.step_schedule,
+            )
+            t.cuda.synchronize()
+            elapsed = time.perf_counter() - start
+            exact = None if first is None else bool(t.equal(video[:, :1], first.to(video)))
+            finite = bool(t.isfinite(video).all() and t.isfinite(audio).all())
+            self.verify(len(records) == stop and exact is not False and finite, "Invalid final latents")
+        finally:
+            profile.close()
+            net._magcache = net._sparse_plan = None
+            cache.free()
+        lat = {"video": video.detach().cpu(), "audio": audio.detach().cpu(), "fps": params.fps}
+        h = hashlib.sha256()
+        components = {}
+        for k in ("video", "audio"):
+            raw = _digest(t, lat[k])
+            h.update(raw)
+            components[k + "_sha256"] = hashlib.sha256(raw).hexdigest()
+        self.consensus(h.hexdigest(), "Latent mismatch across ranks")
+        timings = dict(
+            denoise_s=elapsed,
+            profile=args.profile,
+            layout=layout,
+            selection_audit=plan.measured_selection,
+            finite=finite,
+            first_frame_exact=exact,
+            probe_start=args.probe_start,
+            total_model_evaluations=stop,
+            measured_indices=[r["step"] for r in records if r["measured"]],
+            measured_forward_s=sum(r["forward_s"] for r in records if r["measured"]),
+            steps=records,
+            latents_sha256=h.hexdigest(),
+            sparse=asdict(plan.cfg),
+            cache=asdict(cfg),
+            history=cache.history,
+            request=cond["request"],
             **components,
-            "latents_sha256": latents_sha256,
-            "first_frame_exact": first_exact,
-            "steps": step_records,
-            "sparse": asdict(policy),
-            "cache": asdict(cache_cfg),
-            "request": cond["request"],
-        }
-        _save_json(out_dir / f"timings-rank{rank}.json", timings_payload)
+        )
+        _save_json(out / f"timings-rank{self.rank}.json", timings)
+        if args.save_artifacts:
+            self.primary(lambda: t.save(lat, out / "latents_opt.pt"), "Failed saving latents")
+        return (lat if self.rank == 0 else None), timings
 
-        # 4. Same-process Stage C: 4-node SP-4 Wan2.2 VAE FP32 strip decode + rank-0 EAR-VAE audio
-        c_stats = None
-        if args.limit == 16 or args.decode_probe:
-            trace.begin("stage_c")
-            t_lat = int(video_r0.shape[1]) if rank == 0 else 0
-            meta = [t_lat]
-            dist.broadcast_object_list(meta, src=0)
-            native_frames = 1 + 4 * (meta[0] - 1)
-            tail_dup = _compute_tail_dup(
-                geom_args.fps, native_frames, geom_args.seconds, args.trim_tail_dup, pipe
-            )
-            frames, c_stats = decode_video_sp4(
-                video_r0, rank, device, root / "vae/Wan2.2_VAE.pth", tail_dup=tail_dup
-            )
-            # Rank-zero postprocessing can fail after a successful collective decode.
-            # Publish failure before peers enter their next clean-up barrier.
-            decode_error = None
-            try:
-                if rank == 0:
-                    if args.replace_frame0 and spec["image"]:
-                        w, h_px = pipe.SIZES[geom_args.resolution][geom_args.aspect]
-                        src_img = pipe.load_image(spec["image"])
-                        anchor = np.asarray(
-                            pipe.resizecrop(src_img, h_px, w).resize((w, h_px), Image.Resampling.LANCZOS)
-                        )
-                        if anchor.shape != frames[0].shape:
-                            raise ValueError(
-                                f"Frame-0 anchor shape mismatch: {anchor.shape} vs {frames[0].shape}"
-                            )
-                        c_stats["vae_frame0_mae"] = float(
-                            np.abs(frames[0].astype(np.int16) - anchor.astype(np.int16)).mean()
-                        )
-                        frames[0] = anchor
-                        c_stats["rgb_anchor_sha256"] = hashlib.sha256(anchor.tobytes()).hexdigest()
-                        c_stats["frame0_replaced"] = True
-                    t_aud = time.perf_counter()
-                    decoder = SimpleNamespace(
-                        device=device,
-                        audio_vae=pipe.AudioVAE(
-                            root / "ear_vae", root / "base/audio_latent_stats.safetensors", device
-                        ),
-                    )
-                    audio_pcm = pipe.Magi2Pipeline._decode_audio(decoder, audio_r0)
-                    del decoder
-                    if not np.isfinite(audio_pcm).all():
-                        raise ValueError("Nonfinite decoded audio")
-                    if audio_pcm.ndim != 2 or audio_pcm.shape[1] != 2:
-                        raise ValueError(f"Expected stereo [S, 2] PCM, got {audio_pcm.shape}")
-                    samples = round(len(frames) * 44100 / geom_args.fps)
-                    audio_out = np.pad(
-                        audio_pcm[:samples],
-                        ((0, max(0, samples - len(audio_pcm))), (0, 0)),
-                    )
-                    c_stats["audio_s"] = round(time.perf_counter() - t_aud, 3)
-                    c_stats["audio_samples_in"] = int(len(audio_pcm))
-                    c_stats["samples"] = int(samples)
-                    if args.limit < 16:
-                        c_stats["probe_only"] = True
-                    else:
-                        out_mp4 = out_dir / "output.mp4"
-                        mux(frames, audio_out, geom_args.fps, out_mp4, loudnorm=args.loudnorm)
-                        c_stats["output_mp4"] = str(out_mp4)
-                        c_stats["output_sha256"] = hashlib.sha256(out_mp4.read_bytes()).hexdigest()
-                    _save_json(out_dir / "stage_c.json", c_stats)
-                    del frames, audio_pcm, audio_out
-            except Exception as exc:
-                decode_error = exc
-            try:
-                _verify_all(torch, dist, decode_error is None, "Rank zero failed to finalize Stage C", device)
-            except RuntimeError as exc:
-                if decode_error is not None:
-                    raise exc from decode_error
-                raise
-            _clean(torch, dist)
-            trace.end()
-            trace.idle()
-            _check_swap("stage_c")
-            growth = trace.job["hot_idle"]["allocated"] - hot_after_b
-            _verify_all(torch, dist, growth == 0, "Resident allocation drift after decode", device)
-            if _fingerprint(net) != fp_load:
-                raise RuntimeError("Resident DiT parameter pointers changed during Stage C")
+    def decode(self, lat, spec, out):
+        d, args = self.d, self.args
+        np = d.np
+        length = [lat["video"].shape[1] if self.rank == 0 else 0]
+        self.dist.broadcast_object_list(length, src=0)
+        native = 1 + 4 * (length[0] - 1)
+        target = spec["frames"]
+        tail = (
+            0
+            if target
+            else _compute_tail_dup(spec["fps"], native, spec["seconds"], args.trim_tail_dup, d.pipe)
+        )
+        frames, stats = d.decode_video_sp4(
+            lat["video"] if self.rank == 0 else None,
+            self.rank,
+            self.device,
+            d.MODEL / "vae/Wan2.2_VAE.pth",
+            tail_dup=tail,
+        )
 
-        return {"timings": timings_payload, "stage_c": c_stats}
+        def finalize():
+            rgb = frames if not target else frames[:target]
+            size = (
+                (spec["width"], spec["height"])
+                if spec["width"]
+                else d.pipe.SIZES[spec["resolution"]][spec["aspect_ratio"]]
+            )
+            width, height = size
+            if rgb.shape != (target or native + tail, height, width, 3):
+                raise ValueError("Decoded frame geometry differs from request")
+            stats["frame0_replaced"] = False
+            if args.replace_frame0 and spec["image"]:
+                image = d.pipe.load_image(spec["image"])
+                anchor = np.asarray(
+                    d.pipe.resizecrop(image, height, width).resize(size, d.Image.Resampling.LANCZOS)
+                )
+                if anchor.shape != rgb[0].shape:
+                    raise ValueError("Anchor geometry mismatch")
+                stats["vae_frame0_mae"] = float(
+                    np.abs(rgb[0].astype(np.int16) - anchor.astype(np.int16)).mean()
+                )
+                rgb[0] = anchor
+                if not np.array_equal(rgb[0], anchor):
+                    raise ValueError("Failed to restore anchor")
+                stats.update(
+                    rgb_anchor_sha256=hashlib.sha256(anchor.tobytes()).hexdigest(), frame0_replaced=True
+                )
+            clock = time.perf_counter()
+            decoder = SimpleNamespace(
+                device=self.device,
+                audio_vae=d.pipe.AudioVAE(
+                    d.MODEL / "ear_vae", d.MODEL / "base/audio_latent_stats.safetensors", self.device
+                ),
+            )
+            raw = d.pipe.Magi2Pipeline._decode_audio(decoder, lat["audio"])
+            del decoder
+            if raw.ndim != 2 or raw.shape[1] != 2 or not np.isfinite(raw).all():
+                raise ValueError("Invalid stereo audio")
+            count = round(len(rgb) * 44100 / spec["fps"])
+            pcm = raw[:count]
+            if len(pcm) < count:
+                pcm = np.pad(pcm, ((0, count - len(pcm)), (0, 0)))
+            stats.update(
+                audio_s=time.perf_counter() - clock, frames=len(rgb), samples=count, audio_samples_in=len(raw)
+            )
+            if args.limit < args.steps:
+                stats["probe_only"] = True
+            else:
+                path = out / "output.mp4"
+                if args.save_artifacts:
+                    np.save(out / "output.rgb.npy", rgb)
+                    np.save(out / "output.pcm.npy", raw)
+                clock = time.perf_counter()
+                d.mux(rgb, pcm, spec["fps"], path, loudnorm=args.loudnorm)
+                stats["mux_s"] = time.perf_counter() - clock
+                stats["output_mp4"] = str(path)
+                with path.open("rb") as f:
+                    stats["output_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+            _save_json(out / "stage_c.json", stats)
+            return stats
+
+        return self.primary(finalize, "Rank zero failed to finalize Stage C")
+
+    def generate(self, name, spec, request):
+        out = self.root / name if name else self.root
+        if name:
+            out.mkdir()
+        self.events = []
+        self.trace = self.d.Trace(self.rank, path=out / f"uma-rank{self.rank}.json")
+        self.trace.data.update(case=name, policy=vars(self.args), versions=self.d.versions)
+        print("BEGIN_REQUEST", name, flush=True)
+        cond = self._phase("stage_a", lambda: self.encode(request, spec, out))
+        lat, timings = self._phase("stage_b", lambda cond=cond: self.denoise(cond, spec, out))
+        del cond
+        stats = None
+        if self.args.limit == self.args.steps or self.args.decode_probe:
+            stats = self._phase("stage_c", lambda lat=lat: self.decode(lat, spec, out))
+        del lat
+        self._collect()
+        self.checkpoint(name or "single")
+        final = self.checkpoints[-1]
+        self.trace.data.update(cleanups=self.events, final=final, load_count=self.load_count)
+        self.trace.flush()
+        warm = sum(z["wall_s"] for z in self.trace.data["jobs"])
+        summary = dict(
+            name=name,
+            rank=self.rank,
+            pid=os.getpid(),
+            steps=len(timings["steps"]),
+            warm_s=warm,
+            full_generation=self.args.limit == self.args.steps,
+            finite=timings["finite"],
+            pswpout_delta=final["pswpout"] - self.start_pages,
+            resident_growth_bytes=final["resident_growth_bytes"],
+            cleanups=self.events,
+            **{k: timings[k] for k in ("latents_sha256", "video_sha256", "audio_sha256")},
+        )
+        _save_json(out / f"result-rank{self.rank}.json", summary)
+        print(
+            "END_REQUEST",
+            name,
+            "phases_s",
+            round(warm, 3),
+            "growth",
+            summary["resident_growth_bytes"],
+            flush=True,
+        )
+        return {"timings": timings, "stage_c": stats, "summary": summary}
+
+
+def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
+    jobs = queue(args)
+    root = Path(args.run_dir).expanduser().resolve()
+    for _, spec in jobs:
+        _validate_args(args, spec)
+    if args.dry_run:
+        entries = [_summary(args, name, spec, root / name if name else root) for name, spec in jobs]
+        result = {"mode": "unified_resident", "jobs": entries} if args.jobs else entries[0]
+        print(json.dumps(result, indent=2))
+        return result
+    if int(os.environ.get("WORLD_SIZE", "0")) != 4:
+        raise RuntimeError("unified_resident requires four workers")
+    d = _load_runtime_deps() if deps is None else deps
+    torch, dist = d["torch"], d["dist"]
+    torch.cuda.set_device(0)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    d["cx7_ring"].install(d["parallel"])
+    if not dist.is_initialized():
+        dist.init_process_group(backend="nccl", device_id=torch.device("cuda:0"))
+    try:
+        with torch.no_grad():
+            session = ResidentRun(args, d, root)
+            if deps is None:
+                error = None
+                try:
+                    session.d.versions = d["bound_nccl"](torch)
+                    if args.attn_backend == "sage":
+                        from sageattention import sageattn_qk_int8_pv_fp8_cuda
+
+                        if not callable(sageattn_qk_int8_pv_fp8_cuda):
+                            raise ImportError("Missing SageAttention FP8 API")
+                    print("RUNTIME", session.d.versions, flush=True)
+                except Exception as exc:
+                    error = exc
+                    print("Library check failed:", exc, flush=True)
+                session.verify(error is None, "Check NCCL and SageAttention installations on every node")
+            requests = session.check_queue(jobs)
+            session.load()
+            results = []
+            for index, (name, spec) in enumerate(jobs):
+                result = session.generate(name, spec, requests[index] if requests is not None else None)
+                if not args.jobs:
+                    return result
+                results.append(result["summary"])
+                del result
+            return {"jobs": results, "load_count": session.load_count}
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

@@ -1,4 +1,4 @@
-# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.1.0)
+# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.2.0)
 
 English · [简体中文](README_zh.md)
 
@@ -8,11 +8,26 @@ Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE hea
 
 > **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
+## v1.2.0 · Warm generation on four GB10 nodes
+
+The headline time adds the slowest rank in each of encoding, denoising and decoding with mux. Startup, weight loading, exit, file transfer and optional post-processing are separate. These native 12.5 fps measurements use 16 steps and a 15 s request (189 frames or 15.12 s).
+
+| Workload | Warm A + B + C | Seconds |
+|---|---:|---:|
+| 540p text only | **9m 18s** | 557.85 |
+| 720p text only | **22m 47s** | 1,367.33 |
+| 720p first frame and six reference groups | **27m 44s** | 1,664.12 |
+| Same 720p input after the driver update, before cooling adjustment | **27m 52s** | 1,672.46 |
+
+The two 720p jobs after the update ran in one session, reference first, with **50m 40s** of warm work, one weight load and **0 B** growth in live CUDA allocations on all ranks. Driver 580.178.04 and 580.196.11 produced identical latents, RGB and PCM on this one fixed reference input. The slowest node previously reached 87 °C. Hardware, prompt length, cooling and cache state matter. The text-only cases have fewer tokens and no identity anchor.
+
+The default uses the IEEE router (tile 8), Path 1A sparse attention at 30% with two leading identity references protected where available, and potential cache reuse at steps 6, 8 and 10. Steps 0 and 1 use BF16. Steps 2, 3 and 15 use SageAttention in the middle 36 layers. Choose `--profile v1.1` for C1 and a full BF16 last step or `--profile v1.0` for the original BF16 attention path. See [benchmarks](docs/BENCHMARKS.md) for the scope and limits of the quality checks.
+
 ## v1.1.0 Release
 
 On four GB10 nodes the five-look 720p benchmark took **30m 46s** (1,845.60 s), down **10.2%** from 34m 15s. The busiest node reached 99.24 GiB of system memory. All four reported zero new swap-out pages and zero bytes of growth in live CUDA allocations between the idle samples after denoising and decoding. These figures come from the measured integration run. Release-tree smoke tests use shorter inputs. Interpolation and loudness processing are separate.
 
-The default profile protects the first two image references as identity portraits. Put those images first in the request. If the references have a different role, choose `--no-protect-id-refs`. Steps 0, 1 and 15 stay dense BF16. At steps 2 and 3, SageAttention 2.2.0 runs the middle 36 layers. Other active steps use 30% protected sparse attention with INT8 QK and BF16 PV. Only steps 6, 8 and 10 may reuse the cache.
+The v1.1 profile protects the first two image references as identity portraits. Put those images first in the request. If the references have a different role, choose `--no-protect-id-refs`. Steps 0, 1 and 15 stay dense BF16. At steps 2 and 3, SageAttention 2.2.0 runs the middle 36 layers. Other active steps use 30% protected sparse attention with INT8 QK and BF16 PV. Only steps 6, 8 and 10 may reuse the cache.
 
 **Review status** — Full-speed blind A/B review completed (minor small-face consistency edge remains on `v1.0`, overall perceptual difference is small). Known look-level notes: the Chrome mirror can cover the eyes and the Magenta turn can sweep hair across the face. See the [paired measurements](docs/BENCHMARKS.md) and [quality limits](docs/ERROR_BUDGET.md). Use `--profile v1.0` for the original BF16 attention, router schedule and four cache positions without SageAttention.
 
@@ -76,7 +91,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BENCHMARKS.md](docs/B
 
 ## Quickstart
 
-Requires four Linux `aarch64` GB10 nodes with CUDA 13.0, PyTorch 2.13.0, Triton 3.7.1, Comfy Kitchen 0.2.31, Transformers 5.17.0, NCCL 2.31.2 (RoCEv2 over dual-port CX7 ring), and FFmpeg (H.264/AAC).
+Requires four Linux `aarch64` GB10 nodes with CUDA 13.0, PyTorch 2.13.0, Triton 3.7.1, Comfy Kitchen 0.2.41, Transformers 5.17.0, NCCL 2.31.2 (RoCEv2 over dual-port CX7 ring), and FFmpeg (H.264/AAC).
 
 ### 1. Clone, configure hosts & obtain external assets separately
 
@@ -98,12 +113,13 @@ Verify shard 41 (`base/model-00041-of-00041.safetensors`, outside the 40-shard m
 | `MAGI2_MODEL_DIR` | Local rank files (`ep4_ready/rankN/`, `vae/Wan2.2_VAE.pth`, `ear_vae/`) |
 | `MAGI2_RUN_DIR` | Receipts, UMA telemetry, timings JSON, and output MP4 |
 
+Set `MAGI2_NCCL_LIBRARY` to the absolute path of NCCL 2.31.2 on each node. The launcher checks the version and provider of the loaded symbol. Verify the two-HCA template against `rdma link` and select the commented four-HCA alternative only when applicable. Keep private addresses in an untracked configuration. `MAGI2_CACHE_ROOT` isolates CUDA and Triton build caches per rank. Use `PYTORCH_ALLOC_CONF=backend:native`. The launcher rejects conflicting aliases and expandable segments. The dependency report lists duplicate metadata separately. In the tested installation the active Comfy Kitchen files matched 0.2.41 even though a stale 0.2.31 record remained.
+
 ### 2. Install & verify portable tests on each host
 
 ```bash
 bash scripts/setup_env.sh
-# Install the SM121-compatible SageAttention 2.2.0 build on each node for v1.1.
-.venv/bin/python -m pip install -e ".[sage]"
+# Use a compatible SM121 build of SageAttention 2.2.0.
 source scripts/env.sh
 "$MAGI2_PYTHON" scripts/deps.py
 PYTHONPATH=src "$MAGI2_PYTHON" -m unittest -v tests/test_portable.py
@@ -127,7 +143,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks; verify NET/IB
 ```
 
-### 4. Launch v1.1 Single-Process Resident Native 720p (or 540p)
+### 4. Launch v1.2 Single-Process Resident Native 720p (or 540p)
 
 Place your own first-frame image on rank 0 (e.g. `inputs/sample-portrait.png`) and run the same command on all four ranks:
 
@@ -147,12 +163,23 @@ bash scripts/run_unified.sh --run-id demo540 --profile v1.0 --resolution 540p --
 
 The original three-process phase-separated launcher remains available as a reference control via `bash scripts/run_benchmark_540p.sh --run-id demo540`.
 
+### 5. Run a queue on the same four workers
+
+Copy [the queue example](configs/jobs.example.json), set your media on rank 0 and pass the same queue to each rank. Use a fresh run ID. Results go under `MAGI2_RUN_DIR/<run-id>/<id>`.
+
+```bash
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --dry-run
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --save-artifacts
+```
+
+A job accepts inline fields or `{"id":"shot","config":"request.json"}`. Use `"image":null` and `"reference_groups":[]` for unanchored text-to-video. A group can contain an image, audio, video or a paired video and audio within the upstream model limits. The runner preserves the prompt. Use `--no-protect-id-refs` for unrelated leading references. Override geometry with `--geometry 512 896 65` (width and height in multiples of 16, then exact frames). Choose `--steps N` or a strictly decreasing unshifted curve such as `--step-schedule 1 0.8 0.45 0`. Global CLI overrides affect every job. Short custom schedules need their own quality testing. `--save-artifacts` retains private conditioning and raw arrays. Keep those outside the checkout.
+
 ## Documentation & Verification
 
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — `FlatShards`, streaming Qwen TP-4, branchless sparse Triton attention, fused W4A16 MoE, `MagCache`, SP-4 VAE, and switchless CX7 ring.
-- [Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — v1.1 candidate and prior 540p/720p timings, weight budgets, Layer-02 parity, cache gates, and UMA residency logs.
+- [Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md) — v1.2 and prior 540p/720p timings, weight budgets, Layer-02 parity, cache gates, and UMA residency logs.
 - [Error Budget & Troubleshooting (`docs/ERROR_BUDGET.md`)](docs/ERROR_BUDGET.md) — 4-tier equivalence ledger, anti-compounding firewalls, perceptual QA rubric, and known cluster failure modes.
-- [Roadmap](docs/ROADMAP.md) — v1.1 measurements and a 25–27 minute research target for v1.2.
+- [Roadmap](docs/ROADMAP.md) — measured progress toward the 25–27 minute goal.
 
 ## Attribution
 

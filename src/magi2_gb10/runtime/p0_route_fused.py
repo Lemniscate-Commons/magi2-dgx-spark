@@ -67,9 +67,7 @@ def _fused_gu_sw_kernel(
 
 
 @triton.jit
-def _fused_down_kernel(
-    X, W, Ends, Y, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr
-):
+def _fused_down_kernel(X, W, Ends, Y, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     pid = tl.program_id(0)
     e, base, hi = _group_rows(Ends, pid // (512 // BN), BM)
     if e >= 8:
@@ -90,11 +88,7 @@ def bmm_route(m, x, direct=True):
     n = m.num_experts
     lo = m.head_start * n if m.router.weight.shape[0] != h * n else 0
     weight = m.router.weight[lo : lo + h * n].view(h, n, 512)
-    assert (
-        weight.dtype == torch.float32
-        and m.top_k == 8
-        and not torch.backends.cuda.matmul.allow_tf32
-    )
+    assert weight.dtype == torch.float32 and m.top_k == 8 and not torch.backends.cuda.matmul.allow_tf32
     # Convert and transpose once without materializing an intermediate FP32 slab.
     inputs = (
         x.transpose(0, 1).to(dtype=torch.float32, memory_format=torch.contiguous_format)
@@ -105,9 +99,7 @@ def bmm_route(m, x, direct=True):
     del inputs
     bias = m.router.expert_bias[lo : lo + h * n].view(h, 1, n)
     ids = (scores + bias).topk(8, dim=-1).indices
-    return F.normalize(
-        scores.gather(-1, ids), p=1, dim=-1, eps=1e-12
-    ) * m.route_scale, ids
+    return F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=1e-12) * m.route_scale, ids
 
 
 def decode(w, offset, buf, lut):
@@ -155,13 +147,7 @@ def routing(
 ):
     """Reuse one group's weights for all microbatches. Bound the sorted output by block_s."""
     S, H, D = x.shape
-    assert (
-        H == 4
-        and D == 512
-        and x.dtype == torch.bfloat16
-        and m.num_experts == 256
-        and m.top_k == 8
-    )
+    assert H == 4 and D == 512 and x.dtype == torch.bfloat16 and m.num_experts == 256 and m.top_k == 8
     assert S > 0 and x.stride(-1) == 1 and cap > 0
     block_s = block_s or min(S, 200000)
     assert 0 < block_s <= 200000
@@ -177,24 +163,29 @@ def routing(
     # head whose routed inputs have all been consumed on the same CUDA stream.
     if reuse_heads and (not x.is_contiguous() or torch.is_grad_enabled()):
         raise RuntimeError("Only a contiguous inference receive buffer may be consumed")
-    result = (
-        x if reuse_heads else torch.empty_like(x, memory_format=torch.contiguous_format)
-    )
+    result = x if reuse_heads else torch.empty_like(x, memory_format=torch.contiguous_format)
     gatebuf = x.new_empty(8 * 4096 * 512)
     downbuf = x.new_empty(8 * 512 * 2048)
     hidden = x.new_empty((min(S * 8, cap), 2048))
     rows = None if indirect else x.new_empty((min(S * 8, cap), 512))
     for base in range(0, S, block_s):
         block = x[base : base + block_s]
-        probs, ids = bmm_route(m, block, direct=fast)
+        if getattr(m, "router_kind", "base") == "ieee":
+            from magi2_gb10.runtime.router_ieee import fma, finish
+
+            if not block.is_contiguous() or m.local_heads != 4:
+                raise ValueError("IEEE routing requires contiguous EP4 activations")
+            raw = fma(block, m.router.weight.view(4, 256, 512), (128, 128, 16, 8, 2, 0))
+            probs, ids = finish(m, raw, m.router_tile)
+            del raw
+        else:
+            probs, ids = bmm_route(m, block, direct=fast)
         if mark:
             mark("router")
         flat = ids.view(H, -1)
         order = torch.argsort(flat, dim=1, stable=True)
         inv = torch.empty_like(order)
-        inv.scatter_(
-            1, order, torch.arange(order.size(1), device=x.device).expand_as(order)
-        )
+        inv.scatter_(1, order, torch.arange(order.size(1), device=x.device).expand_as(order))
         count = torch.zeros(H, 256, device=x.device, dtype=torch.int32)
         count.scatter_add_(1, flat, torch.ones_like(flat, dtype=torch.int32))
         ends = count.cumsum(1, dtype=torch.int32)
@@ -215,9 +206,7 @@ def routing(
                 down = decode(m.W_down, off, downbuf, lut)
                 if mark:
                     profile.counts["experts_unpacked"] += 8
-                    profile.counts["max_group_rows"] = max(
-                        profile.counts["max_group_rows"], hi - lo
-                    )
+                    profile.counts["max_group_rows"] = max(profile.counts["max_group_rows"], hi - lo)
                     mark("unpack")
                 for a in range(lo, hi, cap):
                     b = min(hi, a + cap)

@@ -22,6 +22,8 @@ class SparseConfig:
     backend: str = "bf16"
     sparse_backend: str = "bf16"
     exact_steps: tuple[int, ...] = (0, 1, 15)
+    steps: int = 16
+    tail_sage: int = 0
 
     def __post_init__(self):
         if not (
@@ -31,8 +33,12 @@ class SparseConfig:
             and self.min_tokens >= 0
         ):
             raise ValueError("Invalid sparse limits")
-        if self.backend not in ("bf16", "sage") or self.sparse_backend not in ("bf16", "c1"):
+        if self.backend not in ("bf16", "sage") or self.sparse_backend not in ("bf16", "c1", "a"):
             raise ValueError("Unknown attention backend")
+        if self.steps < 1 or self.tail_sage not in (0, 36):
+            raise ValueError("Invalid step count or tail override")
+        if self.tail_sage and (self.backend != "sage" or self.steps - 1 not in self.dense_steps):
+            raise ValueError("The Sage tail needs a dense final step and the Sage backend")
         if self.protect_id_refs and self.protect_all_refs:
             raise ValueError("Choose one reference policy")
 
@@ -44,7 +50,7 @@ class SparseConfig:
         if (
             self.backend == "sage"
             and step in self.dense_steps
-            and step not in self.exact_steps
+            and (step not in self.exact_steps or (self.tail_sage and step == self.steps - 1))
             and layer not in BOUNDARIES
         ):
             return "dense_sage"

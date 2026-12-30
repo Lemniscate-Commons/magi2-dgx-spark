@@ -160,9 +160,7 @@ WAN22_STD = [
 ]
 
 
-def load_decoder_only_wan22(
-    vae_path: Path, device: torch.device
-) -> tuple[WanVAE_, list[torch.Tensor]]:
+def load_decoder_only_wan22(vae_path: Path, device: torch.device) -> tuple[WanVAE_, list[torch.Tensor]]:
     """Load ONLY conv2 + decoder (~2.22 GiB FP32) of Wan2.2_VAE onto device."""
     sd_full = torch.load(str(vae_path), map_location="cpu", weights_only=True)
     dec_sd = {k: v for k, v in sd_full.items() if k.startswith(("decoder.", "conv2."))}
@@ -239,9 +237,7 @@ def _decoder_step_sp4(
     idx = feat_idx[0]
     cache_x = x_chunk[:, :, -CACHE_T:, :, :].clone()
     if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-        cache_x = torch.cat(
-            [feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x], dim=2
-        )
+        cache_x = torch.cat([feat_cache[idx][:, :, -1:, :, :].to(cache_x.device), cache_x], dim=2)
     x = dec.conv1(x_chunk, feat_cache[idx])
     feat_cache[idx] = cache_x
     feat_idx[0] += 1
@@ -302,20 +298,11 @@ def decode_video_sp4(
     t0 = time.perf_counter()
 
     # Broadcast latent shape from rank 0 and transfer [1, 48, T, H, W] to all 4 ranks (~16 MB)
-    shape = (
-        list(video_latent_cpu.shape)
-        if rank == 0 and video_latent_cpu is not None
-        else []
-    )
+    shape = list(video_latent_cpu.shape) if rank == 0 and video_latent_cpu is not None else []
     meta = [shape]
     dist.broadcast_object_list(meta, src=0)
     shape = meta[0]
-    if (
-        len(shape) != 4
-        or shape[0] != 48
-        or min(shape[1:]) <= 0
-        or tail_dup not in (0, 1)
-    ):
+    if len(shape) != 4 or shape[0] != 48 or min(shape[1:]) <= 0 or tail_dup not in (0, 1):
         raise ValueError("Bad decoder input")
     if rank != dist.get_rank():
         raise RuntimeError("Invalid decoder rank")
@@ -333,9 +320,7 @@ def decode_video_sp4(
     t_loaded = time.perf_counter()
 
     # Unscale + conv2
-    z = z / scale[1].view(1, vae_model.z_dim, 1, 1, 1) + scale[0].view(
-        1, vae_model.z_dim, 1, 1, 1
-    )
+    z = z / scale[1].view(1, vae_model.z_dim, 1, 1, 1) + scale[0].view(1, vae_model.z_dim, 1, 1, 1)
     x_all = vae_model.conv2(z)
     del z
 
@@ -356,11 +341,7 @@ def decode_video_sp4(
     feat_cache = [None] * n_conv
 
     native = 1 + 4 * (T_lat - 1)
-    frames_out = (
-        np.empty((native + tail_dup, H_lat * 16, W_lat * 16, 3), np.uint8)
-        if rank == 0
-        else None
-    )
+    frames_out = np.empty((native + tail_dup, H_lat * 16, W_lat * 16, 3), np.uint8) if rank == 0 else None
     offset = 0
     for i in range(T_lat):
         x_chunk = x_all[:, :, i : i + 1, :, :]
@@ -383,9 +364,7 @@ def decode_video_sp4(
         bad = (~torch.isfinite(y_core).all()).int()
         dist.all_reduce(bad, op=dist.ReduceOp.MAX)
         if bad.item():
-            raise ValueError(
-                f"Nonfinite SP-4 VAE output at latent frame {i} rank {rank}"
-            )
+            raise ValueError(f"Nonfinite SP-4 VAE output at latent frame {i} rank {rank}")
 
         # Exact match to stage_c_decode.py uint8 conversion (clamped [-1, 1])
         u8_strip = (
@@ -407,14 +386,10 @@ def decode_video_sp4(
         pad_len = max_core_px - u8_strip.shape[px_dim]
         if pad_len > 0:
             if px_dim == 1:
-                send_buf = torch.zeros(
-                    (t_out, max_core_px, ws, 3), dtype=torch.uint8, device=device
-                )
+                send_buf = torch.zeros((t_out, max_core_px, ws, 3), dtype=torch.uint8, device=device)
                 send_buf[:, :hs] = u8_strip
             else:
-                send_buf = torch.zeros(
-                    (t_out, hs, max_core_px, 3), dtype=torch.uint8, device=device
-                )
+                send_buf = torch.zeros((t_out, hs, max_core_px, 3), dtype=torch.uint8, device=device)
                 send_buf[:, :, :ws] = u8_strip
         else:
             send_buf = u8_strip
@@ -433,9 +408,7 @@ def decode_video_sp4(
                 if px_dim == 1:
                     chunk[:, low:high] = gather_list[r_i][:, : high - low].cpu().numpy()
                 else:
-                    chunk[:, :, low:high] = (
-                        gather_list[r_i][:, :, : high - low].cpu().numpy()
-                    )
+                    chunk[:, :, low:high] = gather_list[r_i][:, :, : high - low].cpu().numpy()
             offset += t_out
         del gather_list, x_chunk
 
@@ -447,7 +420,6 @@ def decode_video_sp4(
 
     del x_all, feat_cache, vae_model, scale
     gc.collect()
-    torch.cuda.empty_cache()
     dist.barrier()
 
     if rank == 0:

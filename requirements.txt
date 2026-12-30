@@ -1,3 +1,5 @@
 # Install from the repository root. Use a compatible GB10 wheel source.
 # Install the optional FlashInfer backend separately after checking CUDA compatibility.
--e .[runtime,test]
+# CUDA 13.0 / PyTorch 2.13.0+cu130 / Triton 3.7.1 / comfy-kitchen 0.2.41
+# The launcher preloads external NCCL 2.31.2. The Sage preset needs SageAttention 2.2.0.
+-e .[runtime,sage,test]

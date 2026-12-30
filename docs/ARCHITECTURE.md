@@ -1,5 +1,13 @@
 # MAGI-2 four-node architecture
 
+## v1.2 resident queue
+
+A single four-rank process group and one sharded DiT serve the ordered queue. Rank zero handles private media. All workers validate the same request structure, sampling policy and prompts before loading the weights. Per-request objects leave scope before checking the model storage addresses and allocated CUDA bytes against the post-load checkpoint. Reserved CUDA memory and Linux MemAvailable are reported independently.
+
+For text-only generation the first temporal block is noisy, the solver updates it, and decode leaves the first RGB frame alone. For an image anchor the latent and RGB checks apply. Each request builds a fresh sequence and mask. Path 1A uses centered keys, a cached rotation, INT8 QK, BF16 PV and an exact dense audio/text path. The default router uses IEEE arithmetic with a tile of 8. Final-step SageAttention applies only to layers 2 through 37.
+
+In the 16-step preset the allocator releases unused blocks before steps 2, 4 and 15 and after Stage C. A guard below 6 GiB of available system RAM may add a release. The transition log includes timing and allocator bytes before and after each release. No persistent compiler cache is cleared.
+
 ## v1.1 policy in the unified runner
 
 One NCCL group executes all stages. Dense shards still use synchronous flat gathers. `--profile v1.0` selects the historical route and normalization code. The v1.1 path sets `k32wide`, a maximum routing slice of 200,000 rows and paired MXFP8 projections. The 199,512 padded rows fit one expert pass.

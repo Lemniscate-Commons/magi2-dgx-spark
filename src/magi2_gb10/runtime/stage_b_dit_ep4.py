@@ -32,8 +32,18 @@ def host_stats():
 
 
 def geometry(cond, ec, args, device):
-    w, h = pipe.SIZES[args.resolution][args.aspect]
-    t, a = pipe.latent_lengths(args.seconds, args.fps, ec.vae_stride[0])
+    import math
+
+    w, h = getattr(args, "size", None) or pipe.SIZES[args.resolution][args.aspect]
+    stride_t, stride_h, stride_w = ec.vae_stride
+    if w % stride_w or h % stride_h:
+        raise ValueError("Requested dimensions are not divisible by the VAE stride")
+    frames = getattr(args, "frames", None)
+    if frames is None:
+        t, a = pipe.latent_lengths(args.seconds, args.fps, stride_t)
+    else:
+        t = 1 + math.ceil((frames - 1) / stride_t)
+        a = math.ceil(frames * 44100 / (1024 * args.fps))
     req = cond.get("request")
     if req and (req["seconds"], req["fps"], req["resolution"], req["aspect_ratio"]) != (
         args.seconds,

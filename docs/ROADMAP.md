@@ -9,15 +9,15 @@ All v1.0 architectural milestones are implemented and verified on four GB10 node
 
 ---
 
-## v1.1.0 candidate · full-speed review pending
+## v1.1.0 · reviewed
 
 The five-look, 199,509-token run finished in **30m 46s**, a **10.2%** reduction from v1.0. The original 20–24 minute estimate was missed. This candidate protects the leading identity references, runs corrected SageAttention in 36 layers at steps 2 and 3, uses C1 at 30% retention and permits three cache reuses. Steps 11 through 15 execute in full. See [measurements](BENCHMARKS.md) and [known limitations](ERROR_BUDGET.md).
 
 The five-second dense-schedule reduction regressed Cobalt p10 and the Magenta mouth metric. The full-length runs rejected all-reference protection, 24% retention and a fourth early skip. No new reference assets are part of the release profile.
 
-## v1.2 research target · 25–27 minutes
+## v1.2 · warm reference measurement
 
-The next iteration targets 25–27 minutes for the same native benchmark. This is a goal. Candidates for separate experiments are router fusion, alternative sparse kernels, local Chrome face protection and an isolated final-step precision test. Compare each change on matched inputs with independent audio, motion, face and memory checks before combining them. All remain outside v1.1.0.
+The original same-input run took 27m 44s warm, above the 25–27 minute research goal. Router fusion, Path 1A and the protected 36-layer tail are now available. Keep identity, motion, PCM, onset, memory and temperature checks paired with speed. The faster text-only workload has fewer tokens and cannot stand in for this comparison.
 
 ## Explicit NO-GO & Freeze List (Ruled Out by Live Measurement / Source Audit)
 

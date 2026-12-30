@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magi2-4xgb10"
-version = "1.1.0"
+version = "1.2.0"
 description = "Single-process resident MAGI-2 (482B) inference with 4-node dense sharding, fused W4A16 MoE, sparse SM121 attention and SP-4 FP32 VAE on four NVIDIA GB10 nodes"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -19,9 +19,10 @@ Issues = "https://github.com/Lemniscate-Commons/magi2-dgx-spark/issues"
 
 [project.optional-dependencies]
 quant = ["torch>=2.8", "safetensors>=0.4", "numpy>=1.26"]
+# Validated with PyTorch cu130 on CUDA 13.0 and an external NCCL 2.31.2 DSO.
 runtime = [
   "torch==2.13.0", "torchvision==0.28.0", "transformers==5.17.0",
-  "triton==3.7.1", "comfy-kitchen==0.2.31", "safetensors==0.8.0",
+  "triton==3.7.1", "comfy-kitchen==0.2.41", "safetensors==0.8.0",
   "numpy>=1.26", "soundfile>=0.12.1", "pillow>=10", "imageio[ffmpeg]==2.37.3",
   "einops>=0.8", "diffusers==0.38.0", "pydantic==2.12.2", "openai>=2",
 ]

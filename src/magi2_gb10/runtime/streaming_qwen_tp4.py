@@ -80,11 +80,7 @@ class _SafetensorsPreadReader:
                 lo, hi = v["data_offsets"]
                 dt = ST_DTYPES[v["dtype"]]
                 shape = v["shape"]
-                if (
-                    lo != offset
-                    or any(n < 0 for n in shape)
-                    or hi - lo != math.prod(shape) * dt.itemsize
-                ):
+                if lo != offset or any(n < 0 for n in shape) or hi - lo != math.prod(shape) * dt.itemsize:
                     raise ValueError(f"Invalid tensor bounds for {key}")
                 offset = hi
             if self.data_base + offset != os.fstat(self.fd).st_size:
@@ -104,10 +100,7 @@ class _SafetensorsPreadReader:
             self.fd = -1
 
     def group_bytes(self, keys: list[str]) -> int:
-        return sum(
-            self.meta[k]["data_offsets"][1] - self.meta[k]["data_offsets"][0]
-            for k in keys
-        )
+        return sum(self.meta[k]["data_offsets"][1] - self.meta[k]["data_offsets"][0] for k in keys)
 
     def read_group_into_pinned(
         self, keys: list[str], pinned_u8: torch.Tensor
@@ -127,9 +120,7 @@ class _SafetensorsPreadReader:
             pad = (-cursor) & 15
             cursor += pad
             if cursor + nbytes > pinned_u8.numel():
-                raise MemoryError(
-                    f"Pinned buffer {pinned_u8.numel()} too small for {cursor + nbytes}"
-                )
+                raise MemoryError(f"Pinned buffer {pinned_u8.numel()} too small for {cursor + nbytes}")
             file_off = self.data_base + lo
             _read_exact(self.fd, mv[cursor : cursor + nbytes], file_off)
             if min_off is None:
@@ -156,11 +147,7 @@ def _assign_group_to_gpu(
     stream: torch.cuda.Stream | None = None,
     consumer_stream: torch.cuda.Stream | None = None,
 ) -> None:
-    ctx = (
-        torch.cuda.stream(stream)
-        if stream is not None
-        else torch.cuda.stream(torch.cuda.current_stream())
-    )
+    ctx = torch.cuda.stream(stream) if stream is not None else torch.cuda.stream(torch.cuda.current_stream())
     with ctx:
         for key, t_cpu, shape, src_dt in views:
             parent_path, attr = key.rsplit(".", 1)
@@ -187,9 +174,7 @@ def _release_group_to_meta(model: nn.Module, keys: list[str]) -> None:
         setattr(
             mod,
             attr,
-            nn.Parameter(
-                torch.empty(p.shape, dtype=p.dtype, device="meta"), requires_grad=False
-            ),
+            nn.Parameter(torch.empty(p.shape, dtype=p.dtype, device="meta"), requires_grad=False),
         )
 
 
@@ -210,9 +195,7 @@ def encode_text_streaming_tp4(
     """
     if __version__ != "5.17.0":
         raise RuntimeError(f"Expected transformers==5.17.0, found {__version__}")
-    assert dist.is_initialized() and dist.get_world_size() == 4, (
-        "Requires active 4-rank process group"
-    )
+    assert dist.is_initialized() and dist.get_world_size() == 4, "Requires active 4-rank process group"
 
     t0 = time.perf_counter()
     tp4_dir = root / f"ep4_ready/rank{rank}/text_encoder_tp4"
@@ -221,13 +204,18 @@ def encode_text_streaming_tp4(
     # 1. Rank 0 tokenizes + preprocesses reference images, broadcasts input dict to all 4 ranks
     batch = None
     if rank == 0:
-        enc = pipe.JointTextEncoder.__new__(pipe.JointTextEncoder)
-        enc.device, enc.offload = device, False
-        enc.processor = AutoProcessor.from_pretrained(tp4_dir, local_files_only=True)
-        inputs_cpu, prompt_start = type(enc)._inputs(enc, prompt, groups)
-        batch = (dict(inputs_cpu), prompt_start)
-        del enc, inputs_cpu
+        try:
+            enc = pipe.JointTextEncoder.__new__(pipe.JointTextEncoder)
+            enc.device, enc.offload = device, False
+            enc.processor = AutoProcessor.from_pretrained(tp4_dir, local_files_only=True)
+            inputs_cpu, prompt_start = type(enc)._inputs(enc, prompt, groups)
+            batch = (dict(inputs_cpu), prompt_start)
+            del enc, inputs_cpu
+        except Exception as exc:
+            batch = {"error": f"{type(exc).__name__}: {exc}"}
     batch = pipe.parallel.broadcast_object(batch)
+    if isinstance(batch, dict):
+        raise RuntimeError("Rank-zero tokenization failed: " + batch["error"])
     inputs_raw, prompt_start = batch
     inputs = {
         k: v if k.startswith("pixel_values") else v.to(device)
@@ -245,9 +233,7 @@ def encode_text_streaming_tp4(
     with closing(_SafetensorsPreadReader(st_path)) as reader:
         # Partition safetensors keys into phase 1 (embed + visual) and per-layer lists
         embed_visual_keys: list[str] = []
-        layer_keys: list[list[str]] = [
-            [] for _ in range(cfg.text_config.num_hidden_layers)
-        ]
+        layer_keys: list[list[str]] = [[] for _ in range(cfg.text_config.num_hidden_layers)]
         for k in reader.meta:
             if k == "language_model.embed_tokens.weight" or k.startswith("visual."):
                 embed_visual_keys.append(k)
@@ -258,20 +244,14 @@ def encode_text_streaming_tp4(
         needed = {
             k
             for k, _ in model.named_parameters()
-            if k.startswith(
-                ("visual.", "language_model.embed_tokens.", "language_model.layers.")
-            )
+            if k.startswith(("visual.", "language_model.embed_tokens.", "language_model.layers."))
         }
         supplied = set(embed_visual_keys).union(*layer_keys)
         if needed != supplied:
-            raise ValueError(
-                f"Unexpected Qwen partition: {sorted(needed ^ supplied)[:3]}"
-            )
+            raise ValueError(f"Unexpected Qwen partition: {sorted(needed ^ supplied)[:3]}")
 
         # 3. Phase 1: Load ONLY embed_tokens + visual (~873 MiB/rank), run _embed, then release immediately
-        ev_bytes = (
-            reader.group_bytes(embed_visual_keys) + len(embed_visual_keys) * 16 + 4096
-        )
+        ev_bytes = reader.group_bytes(embed_visual_keys) + len(embed_visual_keys) * 16 + 4096
         ev_pinned = torch.empty(ev_bytes, dtype=torch.uint8, pin_memory=True)
         ev_views = reader.read_group_into_pinned(embed_visual_keys, ev_pinned)
         _assign_group_to_gpu(model, ev_views, device)
@@ -289,12 +269,17 @@ def encode_text_streaming_tp4(
         # Free pixel tensors immediately
         attn_mask = inputs["attention_mask"]
         del inputs
-        torch.cuda.empty_cache()
         t_embed = time.perf_counter()
 
         # 4. Prepare exact HF Qwen3_5TextModel masks & 3D RoPE embeddings (matching modeling_qwen3_5.py)
         lm = model.language_model
         pos_ids = positions
+        if pos_ids is None:
+            # The no-image Qwen path supplies no M-RoPE indices. It is one
+            # unpadded sequence without a prefix cache.
+            if not bool(attn_mask.all()):
+                raise ValueError("Unexpected text padding")
+            pos_ids = torch.arange(embeds.size(1), device=device)[None]
         if pos_ids.ndim == 2:
             pos_ids = pos_ids[None, ...].expand(4, pos_ids.shape[0], -1)
         if pos_ids.ndim == 3 and pos_ids.shape[0] == 4:
@@ -322,8 +307,7 @@ def encode_text_streaming_tp4(
         # 5. Phase 2: 2-layer double-buffered async streaming through layers[0 .. target_last_layer]
         n_run = target_last_layer + 1
         max_layer_bytes = max(
-            reader.group_bytes(layer_keys[i]) + len(layer_keys[i]) * 16 + 4096
-            for i in range(n_run)
+            reader.group_bytes(layer_keys[i]) + len(layer_keys[i]) * 16 + 4096 for i in range(n_run)
         )
         pinned_slots = [
             torch.empty(max_layer_bytes, dtype=torch.uint8, pin_memory=True),
@@ -336,9 +320,7 @@ def encode_text_streaming_tp4(
 
         with ThreadPoolExecutor(max_workers=1) as io_pool:
             # Prefetch layer 0
-            fut = io_pool.submit(
-                reader.read_group_into_pinned, layer_keys[0], pinned_slots[0]
-            )
+            fut = io_pool.submit(reader.read_group_into_pinned, layer_keys[0], pinned_slots[0])
             views_cur = fut.result()
             _assign_group_to_gpu(
                 model,
@@ -399,11 +381,7 @@ def encode_text_streaming_tp4(
 
         torch.cuda.synchronize()
 
-    feature = (
-        hidden_states[0, prompt_start:]
-        .to(device="cpu", dtype=torch.bfloat16)
-        .contiguous()
-    )
+    feature = hidden_states[0, prompt_start:].to(device="cpu", dtype=torch.bfloat16).contiguous()
     del (
         hidden_states,
         position_embeddings,
@@ -413,7 +391,6 @@ def encode_text_streaming_tp4(
     )
     del pinned_slots, model
     gc.collect()
-    torch.cuda.empty_cache()
     dist.barrier()
 
     if not torch.isfinite(feature).all():
@@ -432,7 +409,7 @@ def encode_text_streaming_tp4(
 
 @torch.no_grad()
 def encode_media_encoder_only(
-    pipe, request, text: torch.Tensor, device: torch.device, root: Path = ROOT
+    pipe, request, text: torch.Tensor, device: torch.device, root: Path = ROOT, *, size=None
 ) -> dict[str, Any]:
     """Rank-0 media encoding using encoder-only Wan2.2_VAE (~0.41 GiB weights instead of 2.63 GiB)."""
     from inference.model.vae2_2 import WanVAE_
@@ -447,9 +424,7 @@ def encode_media_encoder_only(
         # Load ONLY encoder + conv1 (~0.41 GiB FP32) instead of full 2.63 GiB Wan2.2_VAE!
         vae_path = root / "vae/Wan2.2_VAE.pth"
         sd_full = torch.load(str(vae_path), map_location="cpu", weights_only=True)
-        enc_sd = {
-            k: v for k, v in sd_full.items() if k.startswith(("encoder.", "conv1."))
-        }
+        enc_sd = {k: v for k, v in sd_full.items() if k.startswith(("encoder.", "conv1."))}
         del sd_full
         with torch.device("meta"):
             vae_model = WanVAE_(
@@ -466,12 +441,8 @@ def encode_media_encoder_only(
         if extra or any(k.startswith(("encoder.", "conv1.")) for k in missing):
             raise ValueError("Incomplete Wan encoder state")
         del enc_sd
-        vae_model.encoder.to(device=device, dtype=torch.float32).eval().requires_grad_(
-            False
-        )
-        vae_model.conv1.to(device=device, dtype=torch.float32).eval().requires_grad_(
-            False
-        )
+        vae_model.encoder.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
+        vae_model.conv1.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
         # Drop meta decoder/conv2 references
         vae_model.decoder = nn.Identity()
         vae_model.conv2 = nn.Identity()
@@ -495,13 +466,10 @@ def encode_media_encoder_only(
             root / "ear_vae", root / "base/audio_latent_stats.safetensors", device
         )
 
-    cond = runner._encode_conditions(
-        request, *pipe.SIZES[request.resolution][request.aspect_ratio]
-    )
+    cond = runner._encode_conditions(request, *(size or pipe.SIZES[request.resolution][request.aspect_ratio]))
     cond["request"] = asdict(request)
     if vae_holder is not None:
         del vae_model, _EncWrapper, scale, mean, std
     del runner, vae_holder
     gc.collect()
-    torch.cuda.empty_cache()
     return cond

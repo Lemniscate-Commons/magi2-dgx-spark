@@ -1,6 +1,7 @@
 """Standard-library checks for the public package. No GPU or checkpoint required."""
 
 import ast
+from contextlib import nullcontext
 import builtins
 from dataclasses import dataclass
 import json
@@ -446,6 +447,15 @@ class PortableChecks(unittest.TestCase):
                 self._ptr = ptr
                 self.nbytes = nbytes
 
+            def __and__(self, other):
+                return self
+
+            def __le__(self, other):
+                return self
+
+            def max(self):
+                return 1.0
+
             def item(self):
                 return self.val
 
@@ -503,10 +513,16 @@ class PortableChecks(unittest.TestCase):
                 return x
 
         class FakeTorch:
+            no_grad = staticmethod(nullcontext)
+            stack = staticmethod(lambda tensors: FakeTensor(1))
             int32 = "int32"
             uint8 = "uint8"
 
             class cuda:
+                @staticmethod
+                def memory_reserved():
+                    return 2048
+
                 @staticmethod
                 def set_device(_d):
                     pass
@@ -517,7 +533,7 @@ class PortableChecks(unittest.TestCase):
 
                 @staticmethod
                 def empty_cache():
-                    pass
+                    observed["cleanup"] += 1
 
             class backends:
                 class cuda:
@@ -598,7 +614,15 @@ class PortableChecks(unittest.TestCase):
             def __call__(self, *a, **kw):
                 return self.forward(*a, **kw)
 
-        observed = {"load_kwargs": None, "steps": [], "mux_audio_shape": None, "advise": False}
+        observed = {
+            "load_kwargs": None,
+            "steps": [],
+            "mux_audio_shape": None,
+            "advise": False,
+            "cleanup": 0,
+            "loads": 0,
+            "anchors": [],
+        }
 
         def fake_transformer_forward(self, *_a, **_kw):
             p = self._sparse_plan
@@ -607,11 +631,14 @@ class PortableChecks(unittest.TestCase):
                 p.calls.append((layer, kind))
                 if kind == "sparse_c1":
                     p.bounded_calls.append((True, 36.0))
+                if kind == "sparse_a":
+                    p.device_bounds.append(FakeTensor())
             observed["steps"].append((self._sparse_plan.step, self._magcache.step, self._eps[0].step))
             return FakeTensor(1)
 
         class FakeSM:
             EP = FakeEP
+            MX = type("MX", (), {})
             mag = object()
             p0 = SimpleNamespace(transformer_forward=fake_transformer_forward)
 
@@ -621,12 +648,13 @@ class PortableChecks(unittest.TestCase):
 
             @staticmethod
             def load(*_a, **kw):
+                observed["loads"] += 1
                 observed["load_kwargs"] = kw
                 return FakeNet()
 
         class FakeTrace:
             def __init__(self, _rank, path=None):
-                self.data = {"initial": {"pswpout": 10}}
+                self.data = {"initial": {"pswpout": 10}, "jobs": []}
                 self.job = {"hot_idle": {"pswpout": 10, "allocated": 1024}}
 
             def begin(self, _tag):
@@ -636,7 +664,11 @@ class PortableChecks(unittest.TestCase):
                 pass
 
             def idle(self):
-                self.job = {"hot_idle": {"pswpout": 10, "allocated": 1024}}
+                self.job = {"hot_idle": {"pswpout": 10, "allocated": 1024}, "wall_s": 1.0}
+                self.data["jobs"].append(self.job)
+
+            def flush(self):
+                pass
 
         class FakePlan:
             valid, identity_blocks, max_mandatory, required, k_sel = 27000, 0, 32, 32, 128
@@ -647,6 +679,11 @@ class PortableChecks(unittest.TestCase):
                 self.cfg = cfg
                 self.calls = []
                 self.bounded_calls = []
+                self.device_bounds = []
+                self.V, self.A, self.L, self.nbN = 26000, 400, 600, 422
+                self.ref_count = 0
+                self.ref_spans = ()
+                self.mandatory_mask = FakeTensor()
 
             @classmethod
             def from_sequence(cls, _seq, _pol):
@@ -676,7 +713,20 @@ class PortableChecks(unittest.TestCase):
 
         class FakeFlow:
             @staticmethod
-            def run(net_fn, _seq, video, audio, first_frame, steps, video_shift, audio_shift, cache, limit):
+            def run(
+                net_fn,
+                _seq,
+                video,
+                audio,
+                first_frame,
+                steps,
+                video_shift,
+                audio_shift,
+                cache,
+                limit,
+                schedule=None,
+            ):
+                observed["anchors"].append(first_frame is not None)
                 for _ in range(limit):
                     cache.history.append({"skipped": False})
                     net_fn()
@@ -720,6 +770,8 @@ class PortableChecks(unittest.TestCase):
         class FakeCacheCfg:
             enabled: bool = True
             pressure_test: bool = False
+            steps: int = 16
+            protected_steps: tuple = ()
             thresh: float = 0.11
             max_skips: int = 4
             allowed_steps: tuple = (6, 8, 10, 12)
@@ -767,16 +819,22 @@ class PortableChecks(unittest.TestCase):
                 "torch": FakeTorch,
                 "dist": fake_dist,
                 "MODEL": root,
+                "versions": {},
+                "usage": lambda: (32 * 2**20, 10),
+                "snap": lambda: dict(pswpout=10, allocated=1024, reserved=2048),
+                "prepare": lambda *_args: {},
                 "sm": FakeSM,
                 "cx7_ring": SimpleNamespace(install=lambda _p: None),
                 "flow": FakeFlow,
-                "stream_load": SimpleNamespace(advise_magi=lambda _r: observed.__setitem__("advise", True)),
+                "stream_load": SimpleNamespace(
+                    streamed={}, advise_magi=lambda _r: observed.__setitem__("advise", True)
+                ),
                 "MagCacheConfig": FakeCacheCfg,
                 "MagCacheState": FakeCacheState,
                 "SparseConfig": SparseConfig,
                 "SparsePlan": FakePlan,
                 "geometry": lambda _c, _e, _g, _d: (
-                    object(),
+                    SimpleNamespace(total=27000, grid=(13, 56, 32)),
                     FakeTensor(shape=(48, 13, 56, 32)),
                     FakeTensor(shape=(100, 64)),
                 ),
@@ -794,7 +852,7 @@ class PortableChecks(unittest.TestCase):
                         "seconds": 2.0,
                         "seed": 121,
                     },
-                    "first_frame": FakeTensor(shape=(48, 1, 56, 32)),
+                    "first_frame": FakeTensor(shape=(48, 1, 56, 32)) if _r.image else None,
                 },
                 "encode_text_streaming_tp4": lambda *_a, **_kw: (FakeTensor(), {"text_s": 0.1}),
                 "Trace": FakeTrace,
@@ -860,6 +918,30 @@ class PortableChecks(unittest.TestCase):
                 unified_resident.run_resident(args_full, deps=deps)
             self.assertEqual(observed["mux_audio_shape"], (88200, 2))
 
+            jobs = root / "jobs.json"
+            jobs.write_text(
+                json.dumps(
+                    [
+                        {"id": "one", "config": "req.json"},
+                        {"id": "two", "prompt": "text", "seconds": 2, "fps": 25},
+                    ]
+                ),
+                encoding="utf8",
+            )
+            queued = unified_resident.parse_args(["--jobs", str(jobs), "--run-dir", str(root / "queue")])
+            observed.update(loads=0, anchors=[], cleanup=0)
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                result = unified_resident.run_resident(queued, deps=deps)
+            self.assertEqual(result["load_count"], 1)
+            self.assertEqual(observed["loads"], 1)
+            self.assertEqual(observed["anchors"], [True, False])
+            self.assertEqual(observed["cleanup"], 8)
+            for row in result["jobs"]:
+                self.assertEqual([v["point"] for v in row["cleanups"]], [2, 4, 15, "post_stage_c"])
+                self.assertEqual(row["resident_growth_bytes"], 0)
+            self.assertFalse(json.loads((root / "queue/two/stage_c.json").read_text())["frame0_replaced"])
+            self.assertTrue(json.loads((root / "queue/one/stage_c.json").read_text())["frame0_replaced"])
+            self.assertEqual(len(json.loads((root / "queue/residency-rank0.json").read_text())), 3)
             # Reusing a non-empty run directory must fail fast.
             with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
                 with self.assertRaises(RuntimeError):
@@ -879,14 +961,37 @@ class PortableChecks(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     return unified_resident.run_resident(unified_resident.parse_args([*options, *args]))
 
-            modern = dry()
+            latest = dry()
+            self.assertEqual(
+                (
+                    latest["profile"],
+                    latest["sparse_backend"],
+                    latest["router"],
+                    latest["router_tile"],
+                    latest["tail_sage"],
+                ),
+                ("v1.2", "a", "ieee", 8, 36),
+            )
+            modern = dry("--profile", "v1.1")
             self.assertEqual(modern["cache_steps"], [6, 8, 10])
             self.assertEqual(modern["dense_steps"], [0, 1, 2, 3, 15])
             self.assertEqual(modern["exact_steps"], [0, 1, 15])
             self.assertTrue(modern["protect_id_refs"])
             self.assertEqual((modern["attn_backend"], modern["sparse_backend"]), ("sage", "c1"))
             explicit = dry(
-                "--protect-id-refs", "--exact-steps", "0", "1", "15", "--dense", "0", "1", "2", "3", "15"
+                "--profile",
+                "v1.1",
+                "--protect-id-refs",
+                "--exact-steps",
+                "0",
+                "1",
+                "15",
+                "--dense",
+                "0",
+                "1",
+                "2",
+                "3",
+                "15",
             )
             self.assertEqual(explicit, modern)
             old = dry("--profile", "v1.0")
@@ -910,6 +1015,106 @@ class PortableChecks(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     dry(*invalid)
+
+    def test_queue_geometry_and_times(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            p = home / "queue.json"
+            refs = [{"image_path": f"portrait-{i}.png"} for i in range(7)]
+            src = {"prompt": "a quiet garden", "fps": 12.5, "width": 512, "height": 896, "frames": 65}
+
+            def dry(entries, *flags):
+                p.write_text(json.dumps(entries))
+                args = unified_resident.parse_args(
+                    ["--jobs", str(p), "--run-dir", str(home / "runs"), "--dry-run", *flags]
+                )
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return unified_resident.run_resident(args)["jobs"]
+
+            arr = dry([src, dict(src, reference_groups=refs[:1]), dict(src, reference_groups=refs)])
+            self.assertEqual([x["reference_count"] for x in arr], [0, 1, 7])
+            self.assertEqual([x["effective_protection"] for x in arr], [False, True, True])
+            self.assertEqual((arr[0]["width"], arr[0]["height"], arr[0]["frames"]), (512, 896, 65))
+            self.assertIsNone(arr[0]["image"])
+            custom = dry([src], "--step-schedule", "1", "0.8", "0.4", "0.15", "0", "--tail-sage", "0")[0]
+            self.assertEqual(custom["steps"], 4)
+            self.assertEqual(custom["cache_steps"], [])
+            self.assertEqual(custom["measured_indices"], [0, 1, 2, 3])
+            self.assertFalse((home / "runs").exists())
+            for invalid in [
+                [],
+                [dict(src, id="../x")],
+                [dict(src, id="One"), dict(src, id="one")],
+                [dict(src, frames=0)],
+                [dict(src, width=721)],
+                [dict(src, reference_groups=[{}])],
+                [dict(src, reference_groups=[{"image_path": "a", "audio_path": "b"}])],
+            ]:
+                with self.assertRaises(ValueError):
+                    dry(invalid)
+            for invalid in [
+                ("--step-schedule", "1", ".6", ".6", "0"),
+                ("--steps", "0"),
+                ("--cache-steps", "10", "11"),
+            ]:
+                with self.assertRaises(ValueError):
+                    dry([src], *invalid)
+
+    def test_v12_transitions_and_sage(self):
+        from magi2_gb10.runtime.job_spec import cleanup_reason
+        from magi2_gb10.runtime.mask_layout import SparseConfig, MaskLayout
+
+        self.assertEqual([i for i in range(16) if cleanup_reason(i, 16, 6 * 2**20)], [2, 4, 15])
+        self.assertEqual(cleanup_reason(7, 16, 6 * 2**20 - 1), "low_uma")
+        cfg = SparseConfig(
+            backend="sage",
+            sparse_backend="a",
+            tail_sage=36,
+            keep_frac=0.30,
+            dense_steps=(0, 1, 2, 3, 15),
+            protect_id_refs=True,
+        )
+        self.assertEqual(
+            [cfg.route(15, i, False) for i in range(40)],
+            ["dense_bf16"] * 2 + ["dense_sage"] * 36 + ["dense_bf16"] * 2,
+        )
+        self.assertEqual(cfg.route(5, 2, True), "sparse_a")
+        for refs in [[], [(32129, 32194)], [(32129, 32194), (32194, 32321), (32321, 32645)]]:
+            layout = MaskLayout(
+                valid=refs[-1][1] if refs else 32129,
+                video_tokens=30464,
+                audio_tokens=224,
+                text_tokens=1441,
+                frame_tokens=1792,
+                num_frames=17,
+                ref_spans=refs,
+                cfg=cfg,
+            )
+            self.assertEqual(layout.identity_blocks > 0, bool(refs))
+            self.assertLessEqual(layout.required, layout.k_sel)
+            if not refs:
+                self.assertEqual(layout.ref_quota, 0)
+
+    def test_no_duplicate_dependency_shadow(self):
+        import runpy
+
+        helpers = runpy.run_path(str(REPO / "scripts/deps.py"))
+
+        def item(key, version):
+            return SimpleNamespace(metadata={"Name": key}, version=version, files=[])
+
+        for wheels in [
+            [item("comfy_kitchen", "0.2.41"), item("Comfy-Kitchen", "0.2.31")],
+            [item("comfy-kitchen", "0.2.31"), item("COMFY_KITCHEN", "0.2.41")],
+        ]:
+            audit = helpers["inventory"](wheels)
+            self.assertIsNone(audit["comfy-kitchen"])
+            self.assertEqual(
+                audit["duplicate_distributions"]["comfy-kitchen"]["versions"], ["0.2.31", "0.2.41"]
+            )
 
     def test_real_reference_mask_and_v10_bytes(self):
         import hashlib

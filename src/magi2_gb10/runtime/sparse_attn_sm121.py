@@ -132,6 +132,9 @@ class SparsePlan(MaskLayout):
         self.calls = []
         self.bounded_calls = []
         self.audit_selection = False
+        self.device_bounds = []
+        self.padded_output = False
+        self.fused_rotation = False
         self.measured_selection = None
 
     def kind(self):
@@ -307,11 +310,27 @@ def sparse_attention_with_sinks(
     kind = "dense_bf16" if plan is None else plan.kind()
     if plan is not None:
         plan.calls.append((plan.layer_index, kind))
+    padded = plan is not None and getattr(plan, "padded_output", False)
     if kind == "dense_bf16":
+        if padded and S % 4:
+            from magi2_gb10.runtime.rotation12 import dense_bf_padded
+
+            return dense_bf_padded(q, k, v, sinks, scale)
         return dense_attention_with_sinks(q, k, v, sinks, scale)
     if kind == "dense_sage":
         from magi2_gb10.runtime.attn_v11 import dense_sage
 
+        if getattr(plan, "fused_rotation", False):
+            from magi2_gb10.runtime.rotation12 import dense
+
+            if (
+                H != 16
+                or G != 2
+                or scale != 128**-0.5
+                or any(t.stride(1) != D or t.stride(0) * S + t.storage_offset() >= 2**30 for t in (q, k, v))
+            ):
+                raise ValueError("Unsupported fused GQA view")
+            return dense(q, k, v, sinks, plan.at_start, plan.at_end, padded=padded)
         return dense_sage(q, k, v, sinks, plan, scale)
     idx = _select_blocks(q, k, plan)
     if plan.audit_selection and plan.layer_index == 2 and plan.measured_selection is None:
@@ -328,6 +347,10 @@ def sparse_attention_with_sinks(
             sec=time.perf_counter() - t0,
             **result,
         )
+    if kind == "sparse_a":
+        from magi2_gb10.runtime.path_a import path_a
+
+        return path_a(q, k, v, sinks, plan, scale, idx, padded=padded)
     if kind != "sparse_bf16":
         from magi2_gb10.runtime.quant_sparse import quant_sparse
 
