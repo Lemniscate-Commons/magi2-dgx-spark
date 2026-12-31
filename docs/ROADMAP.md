@@ -15,6 +15,17 @@ The five-look, 199,509-token run finished in **30m 46s**, a **10.2%** reduction 
 
 The five-second dense-schedule reduction regressed Cobalt p10 and the Magenta mouth metric. The full-length runs rejected all-reference protection, 24% retention and a fourth early skip. No new reference assets are part of the release profile.
 
+## v1.3.0 · Sealed (26m 41s 720p / 8m 35s 540p T2V)
+
+`v1.3.0` crosses inside the 25–27 minute native 720p 7-reference research goal at **26m 41.02s** warm (`-50.76 s` vs `v1.2.0`, `0.6521` fixed 4-look small-face score, `55.08 dB` same-latent mixed VAE) and brings 540p 15 s T2V down to **8m 34.90s** (`-6.66%`) via protected SM121 native INT8 MoE (`IMMA.16832.S8.S8.SAT` on interior steps `2..steps-2`), mixed BF16-conv / FP32-norm SP-4 VAE, 3-phase lockstep UMA hygiene, and an explicit `200,000` padded-token pre-Stage-B guard.
+
+## v1.4 · Active Research Direction
+
+Work in progress on the pure MAGI-2 482B native quality line (no external upscaler weight downloads):
+- **Fast 10-step `UniPC2` + zero-loss `BF16 Local-Q` attention**: Early 15 s 7-ref 720p probe reached `20m 10s` (`-24.4%` vs `v1.3.0`) with `0` bit diffs across `9.59B` elements on `BF16 Local-Q`; being evaluated as an optional `Fast` tier alongside the 16-step `Quality` default.
+- **Zero-loss systems patches**: Peer-major QK gate layout, EP paired stream overlap, and flat interior weight prefetch (pending live 4-node A/B bit-exact verification).
+- **In-loop native multi-scale denoising (`Grow K=2`)**: Float-pixel bridge between coarse early steps and full-resolution 720p refinement inside the same resident MAGI-2 model.
+
 ## v1.2 · warm reference measurement
 
 The original same-input run took 27m 44s warm, above the 25–27 minute research goal. Router fusion, Path 1A and the protected 36-layer tail are now available. Keep identity, motion, PCM, onset, memory and temperature checks paired with speed. The faster text-only workload has fewer tokens and cannot stand in for this comparison.

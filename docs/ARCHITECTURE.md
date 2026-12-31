@@ -1,5 +1,13 @@
 # MAGI-2 four-node architecture
 
+## v1.3 protected INT8 MoE, mixed BF16-conv SP-4 VAE & lockstep UMA hygiene
+
+`v1.3` keeps the `v1.2` single-process resident model (`69.24 GiB/rank`), `FlatShards` dense weight sharding, and attention schedule unchanged, while adding three production runtime modules without monkey-patching:
+
+- **Protected SM121 INT8 MoE (`runtime/int8_moe.py`)**: Dispatched inside `EP.forward` when `moe_precision == "int8"` on interior steps `2 <= step <= total_steps - 2` (requires IEEE tile-8 indirect routing). Boundary steps `0`, `1`, and `total_steps - 1` execute fused W4A16 (`p0_route_fused.py`). `gate_up` quantizes activations per-row and weights per-channel to INT8 with FP32 scales and FP32 `SwiGLU7` clamping; `down` uses `K64` absmax INT8, lowering both GEMMs to native SM121 `IMMA.16832.S8.S8.SAT`. Before Step 0, `unified_resident.py` checks rank consensus on `seq.total` and enforces `MAX_INT8_MOE_TOKENS = 200,000` (`validate_int8_moe_tokens`); pass `--profile v1.2` or `--moe-precision w4a16` for longer sequences.
+- **Mixed BF16-conv / FP32-norm SP-4 `Wan2.2_VAE` (`runtime/stage_c_sp4_decode.py`)**: When `vae_dtype == "bf16_conv"` (`mixed=True`), forward hooks cast `Conv2d`/`Conv3d` inputs and weights to BF16 and upcast convolution outputs back to FP32, while verifying `RMSNorm` inputs and weights remain FP32 (`residual` paths, temporal `feat_cache`, global attention, and SP-4 strip assembly stay FP32). Per-latent finiteness flags are accumulated on device and reduced once after the decode loop (`host_finite_syncs = 1`).
+- **3-phase lockstep UMA hygiene & telemetry (`unified_resident.py`, `job_spec.py`, `telemetry.py`)**: Synchronizes allocator trims after Stage A, Stage B, and Stage C (`post_stage_a`, `post_stage_b`, `post_stage_c`), checks cluster-wide `min(MemFree)` and `max(reserved - allocated)` on every step (`lockstep_cleanup_reason`: triggers `global_low_memfree` when `min MemFree < 8 GiB` and `max slack > 2 GiB`), tracks `min_free` independently of `MemAvailable` in `Trace.observe`, and flushes only written rank-0 artifacts via `fdatasync` + `POSIX_FADV_DONTNEED`.
+
 ## v1.2 resident queue
 
 A single four-rank process group and one sharded DiT serve the ordered queue. Rank zero handles private media. All workers validate the same request structure, sampling policy and prompts before loading the weights. Per-request objects leave scope before checking the model storage addresses and allocated CUDA bytes against the post-load checkpoint. Reserved CUDA memory and Linux MemAvailable are reported independently.

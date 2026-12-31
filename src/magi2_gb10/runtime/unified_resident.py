@@ -1,11 +1,11 @@
 """Single-process resident MAGI-2 runner for four NVIDIA GB10 nodes.
 
 Runs Stage A (2-layer streaming BF16 Qwen3.5-27B TP-4 + encoder-only Wan2.2 VAE),
-Stage B (4-node bit-exact dense weight sharding + fused W4A16 MoE + multimodal-protected
-sparse Triton attention + Log-SNR secant MagCache), and Stage C (4-node SP-4 FP32
-Wan2.2 VAE strip decoding + rank-0 EAR-VAE stereo audio mux) inside one persistent NCCL
-world with zero subprocess restarts, zero Stage B/C weight reloads, and strict runtime
-acceptance checks.
+Stage B (4-node bit-exact dense weight sharding + protected SM121 INT8 / fused W4A16 MoE
++ multimodal-protected sparse Triton attention + Log-SNR secant MagCache), and Stage C
+(4-node SP-4 mixed BF16-conv / FP32 Wan2.2 VAE strip decoding + rank-0 EAR-VAE stereo
+audio mux) inside one persistent NCCL world with zero subprocess restarts, zero Stage B/C
+weight reloads, lockstep UMA hygiene, and strict runtime acceptance checks.
 """
 
 from __future__ import annotations
@@ -22,7 +22,36 @@ import time
 from types import SimpleNamespace
 
 
-from magi2_gb10.runtime.job_spec import _validate_args, queue, resolve_schedule, cleanup_reason
+from magi2_gb10.runtime.job_spec import (
+    MAX_INT8_MOE_TOKENS,
+    _validate_args,
+    cleanup_reason,
+    lockstep_cleanup_reason,
+    queue,
+    resolve_schedule,
+    validate_int8_moe_tokens,
+)
+
+
+def _flush_file(path: Path) -> dict:
+    started = time.perf_counter()
+    has_sync = hasattr(os, "fdatasync")
+    has_advise = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+    with path.open("r+b", buffering=0) as fp:
+        size = os.fstat(fp.fileno()).st_size
+        if size <= 0:
+            raise RuntimeError(f"Empty output artifact: {path}")
+        if has_sync:
+            os.fdatasync(fp.fileno())
+        if has_advise:
+            os.posix_fadvise(fp.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    return dict(
+        file=path.name,
+        bytes=size,
+        fdatasync=has_sync,
+        fadvise_dontneed=has_advise,
+        ms=1000.0 * (time.perf_counter() - started),
+    )
 
 
 def _verify_all(torch_mod, dist_mod, ok: bool, label: str, device) -> None:
@@ -97,7 +126,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--no-shard-dense", dest="shard_dense", action="store_false")
     ap.add_argument("--split-dtype", choices=("bf16", "mxfp8"), default="bf16")
-    ap.add_argument("--profile", choices=("v1.2", "v1.1", "v1.0"), default="v1.2")
+    ap.add_argument("--profile", choices=("v1.3", "v1.2", "v1.1", "v1.0"), default="v1.3")
+    ap.add_argument(
+        "--moe-precision",
+        choices=("int8", "w4a16"),
+        default=None,
+        help="Interior-step routed MoE precision (v1.3 default: int8; <=v1.2 default: w4a16)",
+    )
+    ap.add_argument(
+        "--vae-dtype",
+        choices=("bf16_conv", "fp32"),
+        default=None,
+        help="SP-4 Wan2.2 VAE decoder mode (v1.3 default: bf16_conv; <=v1.2 default: fp32)",
+    )
     ap.add_argument("--attn-backend", choices=("sage", "bf16"), default=None)
     ap.add_argument("--sparse-backend", choices=("a", "c1", "bf16"), default=None)
     keep = ap.add_mutually_exclusive_group()
@@ -250,12 +291,15 @@ def _summary(args, name, spec, output):
         seed=spec["seed"],
         steps=args.steps,
         step_schedule=args.step_schedule,
+        max_padded_tokens=MAX_INT8_MOE_TOKENS if args.moe_precision == "int8" else 262144,
         measured_indices=list(range(args.probe_start, args.probe_start + args.limit)),
         **{
             k: getattr(args, k)
             for k in (
                 "shard_dense",
                 "split_dtype",
+                "moe_precision",
+                "vae_dtype",
                 "keep_frac",
                 "attn_backend",
                 "sparse_backend",
@@ -299,6 +343,10 @@ class ResidentRun:
         self.load_count = 0
         self.checkpoints = []
         self.events = []
+        self.guard = []
+        self.writes = []
+        self.active_output = None
+        self._phase_files: dict[str, list[Path]] = {}
 
     def verify(self, ok, message):
         _verify_all(self.torch, self.dist, ok, message, self.device)
@@ -392,12 +440,59 @@ class ResidentRun:
             )
         )
 
+    def _memfree_kib(self, fallback_kib: int) -> int:
+        probe = getattr(self.d, "memfree", None)
+        if callable(probe):
+            return int(probe())
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="ascii").splitlines():
+                if line.startswith("MemFree:"):
+                    return int(line.split()[1])
+        return int(fallback_kib)
+
+    def flush_artifacts(self, phase: str) -> None:
+        if self.rank != 0 or self.active_output is None:
+            return
+        for path in self._phase_files.pop(phase, ()):
+            if path.is_file():
+                self.writes.append(dict(phase=phase, **_flush_file(path)))
+        _save_json(self.active_output / "artifact_hygiene.json", self.writes)
+
+    def lockstep_reason(self, step: int, steps: int, available: int):
+        if self.args.profile != "v1.3":
+            return cleanup_reason(step, steps, available)
+        t = self.torch
+        free = self._memfree_kib(available)
+        slack = int(t.cuda.memory_reserved() - t.cuda.memory_allocated())
+        data = t.tensor([free, available, -slack], device=self.device, dtype=t.int64)
+        self.dist.all_reduce(data, op=self.dist.ReduceOp.MIN)
+        minfree, minavail, neg = data.tolist()
+        del data
+        reason = lockstep_cleanup_reason(step, steps, minavail, minfree, -neg)
+        self.guard.append(
+            dict(
+                step=step,
+                local_free_kib=free,
+                local_available_kib=available,
+                local_slack_bytes=slack,
+                min_free_kib=minfree,
+                min_available_kib=minavail,
+                max_slack_bytes=-neg,
+                trigger=bool(minfree < 8 * 2**20 and -neg > 2 * 2**30),
+                reason=reason,
+            )
+        )
+        return reason
+
     def _phase(self, name, work):
         self.dist.barrier()
         trace = self.trace
         trace.begin(name)
         try:
             value = work()
+            if self.args.profile == "v1.3" and name in ("stage_a", "stage_b", "stage_c"):
+                self.primary(lambda: self.flush_artifacts(name), "Artifact fdatasync / fadvise failed")
             self.torch.cuda.synchronize()
             self.dist.barrier()
         except Exception:
@@ -407,7 +502,11 @@ class ResidentRun:
             raise
         trace.end()
         self._collect()
-        if name == "stage_c":
+        if self.args.profile == "v1.3" and name in ("stage_a", "stage_b", "stage_c"):
+            self.dist.barrier()
+            self._release("post_" + name, "phase", self.d.usage()[0])
+            self.dist.barrier()
+        elif name == "stage_c":
             self._release("post_stage_c", "phase", self.d.usage()[0])
             self.dist.barrier()
         trace.idle()
@@ -460,7 +559,7 @@ class ResidentRun:
             for k in ("TRITON_CACHE_DIR", "CUDA_CACHE_PATH", "TORCH_HOME", "TORCHINDUCTOR_CACHE_DIR")
         }
         self.trace.data["package"] = str(Path(__file__).resolve())
-        self.trace.data["workspace"] = d.prepare(self.torch, d.sm, args.profile == "v1.2")
+        self.trace.data["workspace"] = d.prepare(self.torch, d.sm, args.profile in ("v1.3", "v1.2"))
         self._collect()
         pack = d.MODEL / f"ep4_ready/rank{self.rank}"
         self.ec = d.sm.load_config(str(pack / "base/config.json")).evaluation_config
@@ -487,8 +586,10 @@ class ResidentRun:
                     module.legacy = not net.fast_norm
                     module.router_kind = args.router
                     module.router_tile = args.router_tile
+                    module.moe_precision = args.moe_precision
+                    module.total_steps = args.steps
                 if isinstance(module, d.sm.MX):
-                    module.single_out = args.profile == "v1.2"
+                    module.single_out = args.profile in ("v1.3", "v1.2")
             net.forward = d.sm.p0.transformer_forward.__get__(net)
             return net
 
@@ -528,7 +629,9 @@ class ResidentRun:
             )
             _save_json(out / "stage_a.json", stats)
             if self.args.save_artifacts:
-                self.torch.save(pkg, out / "cond_opt.pt")
+                cond_path = out / "cond_opt.pt"
+                self.torch.save(pkg, cond_path)
+                self._phase_files.setdefault("stage_a", []).append(cond_path)
             return pkg
 
         cond = self.primary(media, "Condition encoding failed")
@@ -571,11 +674,16 @@ class ResidentRun:
         )
         seq, video, audio = d.geometry(cond, self.ec, params, self.device)
         plan = d.SparsePlan.from_sequence(seq, policy)
-        if plan.valid > 2**18 and args.profile == "v1.2":
-            raise ValueError("v1.2 attention supports at most 262144 valid tokens including references")
+        if plan.valid > 2**18 and args.profile in ("v1.3", "v1.2"):
+            raise ValueError(
+                f"{args.profile} attention supports at most 262144 valid tokens including references"
+            )
+        if args.moe_precision == "int8":
+            self.consensus(int(seq.total), "Padded sequence length differs across ranks")
+            validate_int8_moe_tokens(int(seq.total))
         plan.audit_selection = args.audit_selection and plan.cfg.enabled
-        plan.padded_output = args.profile == "v1.2"
-        plan.fused_rotation = args.profile == "v1.2"
+        plan.padded_output = args.profile in ("v1.3", "v1.2")
+        plan.fused_rotation = args.profile in ("v1.3", "v1.2")
         layout = dict(
             valid=plan.valid,
             total=seq.total,
@@ -619,9 +727,13 @@ class ResidentRun:
             nonlocal last
             i = len(records)
             available, pages = d.usage()
-            reason = cleanup_reason(i, args.steps, available)
+            reason = self.lockstep_reason(i, args.steps, available)
             if reason:
+                if args.profile == "v1.3":
+                    self.dist.barrier()
                 self._release(i, reason, available)
+                if args.profile == "v1.3":
+                    self.dist.barrier()
             plan.step = cache.step = i
             plan.calls.clear()
             plan.bounded_calls.clear()
@@ -731,6 +843,8 @@ class ResidentRun:
         timings = dict(
             denoise_s=elapsed,
             profile=args.profile,
+            moe_precision=args.moe_precision,
+            vae_dtype=args.vae_dtype,
             layout=layout,
             selection_audit=plan.measured_selection,
             finite=finite,
@@ -744,12 +858,16 @@ class ResidentRun:
             sparse=asdict(plan.cfg),
             cache=asdict(cfg),
             history=cache.history,
+            uma_guards=self.guard,
             request=cond["request"],
             **components,
         )
         _save_json(out / f"timings-rank{self.rank}.json", timings)
         if args.save_artifacts:
-            self.primary(lambda: t.save(lat, out / "latents_opt.pt"), "Failed saving latents")
+            lat_path = out / "latents_opt.pt"
+            self.primary(lambda: t.save(lat, lat_path), "Failed saving latents")
+            if self.rank == 0:
+                self._phase_files.setdefault("stage_b", []).append(lat_path)
         return (lat if self.rank == 0 else None), timings
 
     def decode(self, lat, spec, out):
@@ -770,6 +888,7 @@ class ResidentRun:
             self.device,
             d.MODEL / "vae/Wan2.2_VAE.pth",
             tail_dup=tail,
+            mixed=(args.vae_dtype == "bf16_conv"),
         )
 
         def finalize():
@@ -822,10 +941,14 @@ class ResidentRun:
             else:
                 path = out / "output.mp4"
                 if args.save_artifacts:
-                    np.save(out / "output.rgb.npy", rgb)
-                    np.save(out / "output.pcm.npy", raw)
+                    rgb_path = out / "output.rgb.npy"
+                    pcm_path = out / "output.pcm.npy"
+                    np.save(rgb_path, rgb)
+                    np.save(pcm_path, raw)
+                    self._phase_files.setdefault("stage_c", []).extend([rgb_path, pcm_path])
                 clock = time.perf_counter()
                 d.mux(rgb, pcm, spec["fps"], path, loudnorm=args.loudnorm)
+                self._phase_files.setdefault("stage_c", []).append(path)
                 stats["mux_s"] = time.perf_counter() - clock
                 stats["output_mp4"] = str(path)
                 with path.open("rb") as f:
@@ -839,7 +962,11 @@ class ResidentRun:
         out = self.root / name if name else self.root
         if name:
             out.mkdir()
+        self.active_output = out
         self.events = []
+        self.guard = []
+        self.writes = []
+        self._phase_files = {"stage_a": [], "stage_b": [], "stage_c": []}
         self.trace = self.d.Trace(self.rank, path=out / f"uma-rank{self.rank}.json")
         self.trace.data.update(case=name, policy=vars(self.args), versions=self.d.versions)
         print("BEGIN_REQUEST", name, flush=True)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magi2-4xgb10"
-version = "1.2.0"
-description = "Single-process resident MAGI-2 (482B) inference with 4-node dense sharding, fused W4A16 MoE, sparse SM121 attention and SP-4 FP32 VAE on four NVIDIA GB10 nodes"
+version = "1.3.0"
+description = "Single-process resident MAGI-2 (482B) inference with 4-node dense sharding, protected SM121 INT8 MoE, sparse attention and mixed BF16-conv SP-4 VAE on four NVIDIA GB10 nodes"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"

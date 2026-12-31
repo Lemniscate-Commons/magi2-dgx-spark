@@ -233,6 +233,32 @@ class EP(mag.MultiHeadMoE):
         from magi2_gb10.runtime import p0_route
 
         if self.backend == "w4a16" and getattr(self, "fused", False):
+            total_steps = getattr(self, "total_steps", 16)
+            if (
+                getattr(self, "moe_precision", "w4a16") == "int8"
+                and total_steps > 3
+                and 2 <= self.step <= total_steps - 2
+            ):
+                from magi2_gb10.runtime import int8_moe
+
+                if not (
+                    getattr(self, "router_kind", "base") == "ieee"
+                    and getattr(self, "router_tile", 8) == 8
+                    and self.indirect
+                    and heads.is_contiguous()
+                ):
+                    raise RuntimeError("Protected INT8 MoE requires IEEE tile-8 indirect contiguous EP4 routing")
+                out = int8_moe.fused(
+                    self,
+                    heads,
+                    byte_table(heads.device),
+                    int8_moe.DEFAULT_RECIPE,
+                    native=True,
+                    pr=getattr(self, "breakdown", None),
+                    asm=getattr(self, "int8_asm", None),
+                    config=int8_moe.DEFAULT_CONFIG,
+                )
+                return parallel.head_to_seq(out).reshape(len(x), -1)
             from magi2_gb10.runtime import p0_route_fused
 
             legacy = getattr(self, "legacy", True)

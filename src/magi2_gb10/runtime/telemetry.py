@@ -94,6 +94,7 @@ class Trace:
             self.job.setdefault("first_new_pswpout_sample", row)
         for name, key in [
             ("peak_uma", lambda r: -r["MemAvailable"]),
+            ("min_free", lambda r: -r["MemFree"]),
             ("peak_observed_allocated", lambda r: r["allocated"]),
             ("min_cuda", lambda r: -r["cudaMemGetInfo"]["free"]),
             ("peak_process_swap", lambda r: r.get("process_VmSwap", 0)),

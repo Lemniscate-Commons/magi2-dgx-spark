@@ -1,4 +1,4 @@
-# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.2.0)
+# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.3.0)
 
 English · [简体中文](README_zh.md)
 
@@ -7,6 +7,26 @@ English · [简体中文](README_zh.md)
 Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load, zero new swap-out pages, and zero memory leak**.
 
 > **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+## v1.3.0 · Protected SM121 INT8 MoE, Mixed BF16-Conv SP-4 VAE & Lockstep UMA Hygiene
+
+`v1.3.0` promotes three verified systems upgrades onto the `v1.2.0` resident architecture without altering the attention schedule or weight residency (`69.24 GiB/rank`, one load per queue, `0 B` live growth, `0` new swap-out pages across all four nodes):
+
+1. **Protected SM121 Native INT8 Routed MoE (`runtime/int8_moe.py`)**: On interior steps (`2..steps-2`), routed `gate_up` runs row/channel INT8 and `down` runs `K64` absmax INT8 lowering directly to native SM121 **`IMMA.16832.S8.S8.SAT`** tensor-core instructions (`SwiGLU7` clamped in FP32). Steps `0`, `1`, and `steps-1` stay in exact W4A16. Enforces an explicit pre-Stage-B **`200,000` padded-token cap** (`validate_int8_moe_tokens`); pass `--profile v1.2` or `--moe-precision w4a16` for longer sequences up to `262,144` valid tokens.
+2. **Mixed BF16-Conv / FP32-Norm SP-4 `Wan2.2_VAE` (`runtime/stage_c_sp4_decode.py`, `--vae-dtype bf16_conv`)**: Casts `Conv2d`/`Conv3d` layers to BF16 while preserving residual paths, temporal `feat_cache`, global attention, `RMSNorm`, and SP-4 strip assembly in FP32, and hoists per-latent finite checks into one host sync (`PSNR = 55.08 dB` on identical 189-frame 720p latents vs FP32, cutting Stage C video decode from `62.84 s → 43.51 s` at 720p and `35.52 s → 24.44 s` at 540p).
+3. **3-Phase Lockstep UMA Hygiene**: Synchronizes allocator trims after Stage A, Stage B, and Stage C, adds a cluster-wide `global_low_memfree` guard (`min MemFree < 8 GiB` and `max allocator slack > 2 GiB`), tracks `min_free` independently of `MemAvailable` in `telemetry.py`, and applies `fdatasync` + `POSIX_FADV_DONTNEED` to rank-0 written artifacts.
+
+All warm measurements below come from the byte-equivalent `v1.3-rc` candidate on four GB10 nodes (16 steps, 15 s request / 189 native frames @ 12.5 fps, seed `121`, zero new swap-out, zero thermal throttling). Clean-tag post-release smoke receipts will be appended separately.
+
+| Workload (15 s · 12.5 fps · 16 steps) | Valid Tokens | v1.2.0 Warm | **v1.3-rc Warm** | Saved | Stage A / B / C (s) |
+|---|---:|---:|---:|---:|---|
+| **540p text only** | 87,055 | 9m 11.65s | **8m 34.90s** | **-36.75 s (-6.66%)** | `11.29 / 474.36 / 29.25` |
+| **540p 2-ref portrait** | 95,435 | 10m 19.63s | **9m 40.70s** | **-38.94 s (-6.28%)** | `22.85 / 528.79 / 29.06` |
+| **540p 7-ref five-look** | 112,725 | 12m 42.75s | **12m 04.23s** | **-38.52 s (-5.05%)** | `28.57 / 666.32 / 29.34` |
+| **720p 7-ref five-look** | 199,509 | 27m 31.78s | **26m 41.02s** | **-50.76 s (-3.07%)** | `29.65 / 1,522.21 / 49.17` |
+
+- **720p paired quality vs `v1.2.0`**: Fixed 4-look small-face median `0.6481 → 0.6521` (`+0.0040`), zero cut-frame drift, raw PCM cosine `0.99695`, onset F1 `0.99237`, same-latent mixed-VAE vs FP32 `55.08 dB` (`MAE 0.197/255`).
+- **Profile fallback**: Default is `--profile v1.3` (`--moe-precision int8 --vae-dtype bf16_conv`). Pass `--profile v1.2` for W4A16 MoE + FP32 VAE, `--profile v1.1` for C1 + dense BF16 final step, or `--profile v1.0` for original BF16 attention. See [benchmarks](docs/BENCHMARKS.md) and [error budget](docs/ERROR_BUDGET.md) for per-shot details and caveats.
 
 ## v1.2.0 · Warm generation on four GB10 nodes
 
@@ -146,7 +166,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks; verify NET/IB
 ```
 
-### 4. Launch v1.2 Single-Process Resident Native 720p (or 540p)
+### 4. Launch v1.3 Single-Process Resident Native 720p (or 540p)
 
 Place your own first-frame image on rank 0 (e.g. `inputs/sample-portrait.png`) and run the same command on all four ranks:
 
@@ -155,12 +175,16 @@ Place your own first-frame image on rank 0 (e.g. `inputs/sample-portrait.png`) a
 bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png --dry-run
 
-# Live 4-node Native 720p 15s (69.24 GiB/rank resident, 0 swap):
+# Live 4-node Native 720p 15s (v1.3 default: protected INT8 MoE + mixed BF16-conv SP-4 VAE):
 bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png
 
-# Live 4-node 540p 15s (~15m 07s):
-bash scripts/run_unified.sh --run-id demo540 --profile v1.0 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
+# Fallback to W4A16 MoE + FP32 VAE (or sequences > 200,000 padded tokens):
+bash scripts/run_unified.sh --run-id demo720_v12 --profile v1.2 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
+    --image inputs/sample-portrait.png
+
+# Live 4-node 540p 15s (~8m 35s T2V / ~12m 04s 7-ref):
+bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
     --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 

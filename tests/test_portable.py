@@ -459,6 +459,9 @@ class PortableChecks(unittest.TestCase):
             def item(self):
                 return self.val
 
+            def tolist(self):
+                return list(self.val) if isinstance(self.val, (list, tuple)) else [self.val]
+
             def to(self, *_a, **_kw):
                 return self
 
@@ -512,13 +515,22 @@ class PortableChecks(unittest.TestCase):
             def abs(x):
                 return x
 
+            @staticmethod
+            def save(path, _arr):
+                Path(path).write_bytes(b"npy")
+
         class FakeTorch:
             no_grad = staticmethod(nullcontext)
             stack = staticmethod(lambda tensors: FakeTensor(1))
             int32 = "int32"
+            int64 = "int64"
             uint8 = "uint8"
 
             class cuda:
+                @staticmethod
+                def memory_allocated():
+                    return 1024
+
                 @staticmethod
                 def memory_reserved():
                     return 2048
@@ -549,6 +561,10 @@ class PortableChecks(unittest.TestCase):
                 return FakeTensor(val)
 
             @staticmethod
+            def save(_obj, path):
+                Path(path).write_bytes(b"pt")
+
+            @staticmethod
             def isfinite(_t):
                 return FakeTensor(1)
 
@@ -559,6 +575,7 @@ class PortableChecks(unittest.TestCase):
         class FakeDist:
             class ReduceOp:
                 MAX = "max"
+                MIN = "min"
 
             def __init__(self):
                 self.inited = False
@@ -622,10 +639,16 @@ class PortableChecks(unittest.TestCase):
             "cleanup": 0,
             "loads": 0,
             "anchors": [],
+            "mixed_flags": [],
+            "ep_config": None,
         }
 
         def fake_transformer_forward(self, *_a, **_kw):
             p = self._sparse_plan
+            observed["ep_config"] = (
+                getattr(self._eps[0], "moe_precision", None),
+                getattr(self._eps[0], "total_steps", None),
+            )
             for layer in range(40):
                 kind = p.cfg.route(p.step, layer, p.is_sparse_step())
                 p.calls.append((layer, kind))
@@ -839,9 +862,9 @@ class PortableChecks(unittest.TestCase):
                     FakeTensor(shape=(100, 64)),
                 ),
                 "mux": fake_mux,
-                "decode_video_sp4": lambda _v, _r, _d, _p, tail_dup=0: (
-                    FakeArray((49 + tail_dup, 896, 512, 3)),
-                    {"tail": tail_dup},
+                "decode_video_sp4": lambda _v, _r, _d, _p, tail_dup=0, mixed=False: (
+                    observed["mixed_flags"].append(mixed)
+                    or (FakeArray((49 + tail_dup, 896, 512, 3)), {"tail": tail_dup, "mixed": mixed})
                 ),
                 "StepProfile": FakeProfile,
                 "encode_media_encoder_only": lambda _p, _r, _t, _d, root=None: {
@@ -935,13 +958,70 @@ class PortableChecks(unittest.TestCase):
             self.assertEqual(result["load_count"], 1)
             self.assertEqual(observed["loads"], 1)
             self.assertEqual(observed["anchors"], [True, False])
-            self.assertEqual(observed["cleanup"], 8)
+            self.assertEqual(observed["ep_config"], ("int8", 16))
+            self.assertEqual(observed["mixed_flags"][-2:], [True, True])
+            self.assertEqual(observed["cleanup"], 12)
             for row in result["jobs"]:
-                self.assertEqual([v["point"] for v in row["cleanups"]], [2, 4, 15, "post_stage_c"])
+                self.assertEqual(
+                    [v["point"] for v in row["cleanups"]],
+                    ["post_stage_a", 2, 4, 15, "post_stage_b", "post_stage_c"],
+                )
                 self.assertEqual(row["resident_growth_bytes"], 0)
+            for job_id in ("one", "two"):
+                hygiene = json.loads((root / "queue" / job_id / "artifact_hygiene.json").read_text())
+                self.assertEqual([h["file"] for h in hygiene], ["output.mp4"])
             self.assertFalse(json.loads((root / "queue/two/stage_c.json").read_text())["frame0_replaced"])
             self.assertTrue(json.loads((root / "queue/one/stage_c.json").read_text())["frame0_replaced"])
             self.assertEqual(len(json.loads((root / "queue/residency-rank0.json").read_text())), 3)
+
+            # Explicit v1.2 profile preserves legacy 4-cleanup cadence, W4A16 MoE, and FP32 VAE.
+            queued_v12 = unified_resident.parse_args(
+                ["--jobs", str(jobs), "--profile", "v1.2", "--run-dir", str(root / "queue_v12")]
+            )
+            observed.update(loads=0, anchors=[], cleanup=0)
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                result_v12 = unified_resident.run_resident(queued_v12, deps=deps)
+            self.assertEqual(result_v12["load_count"], 1)
+            self.assertEqual(observed["ep_config"], ("w4a16", 16))
+            self.assertEqual(observed["mixed_flags"][-2:], [False, False])
+            self.assertEqual(observed["cleanup"], 8)
+            for row in result_v12["jobs"]:
+                self.assertEqual([v["point"] for v in row["cleanups"]], [2, 4, 15, "post_stage_c"])
+
+            # P0-01: Sequence above 200,000 padded tokens fails pre-Step-0 on v1.3 INT8 MoE,
+            # but proceeds cleanly when falling back to --profile v1.2 or --moe-precision w4a16.
+            deps_over_cap = dict(
+                deps,
+                geometry=lambda _c, _e, _g, _d: (
+                    SimpleNamespace(total=200004, grid=(13, 56, 32)),
+                    FakeTensor(shape=(48, 13, 56, 32)),
+                    FakeTensor(shape=(100, 64)),
+                ),
+            )
+            observed["steps"].clear()
+            over_v13 = unified_resident.parse_args(
+                ["--config", str(cfg), "--run-dir", str(root / "over_v13"), "--limit", "2"]
+            )
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                with self.assertRaises(ValueError):
+                    unified_resident.run_resident(over_v13, deps=deps_over_cap)
+            self.assertEqual(observed["steps"], [])
+            over_w4a16 = unified_resident.parse_args(
+                [
+                    "--config",
+                    str(cfg),
+                    "--run-dir",
+                    str(root / "over_w4a16"),
+                    "--moe-precision",
+                    "w4a16",
+                    "--limit",
+                    "2",
+                ]
+            )
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                unified_resident.run_resident(over_w4a16, deps=deps_over_cap)
+            self.assertEqual(len(observed["steps"]), 2)
+
             # Reusing a non-empty run directory must fail fast.
             with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
                 with self.assertRaises(RuntimeError):
@@ -965,12 +1045,29 @@ class PortableChecks(unittest.TestCase):
             self.assertEqual(
                 (
                     latest["profile"],
+                    latest["moe_precision"],
+                    latest["vae_dtype"],
+                    latest["max_padded_tokens"],
                     latest["sparse_backend"],
                     latest["router"],
                     latest["router_tile"],
                     latest["tail_sage"],
                 ),
-                ("v1.2", "a", "ieee", 8, 36),
+                ("v1.3", "int8", "bf16_conv", 200000, "a", "ieee", 8, 36),
+            )
+            v12 = dry("--profile", "v1.2")
+            self.assertEqual(
+                (
+                    v12["profile"],
+                    v12["moe_precision"],
+                    v12["vae_dtype"],
+                    v12["max_padded_tokens"],
+                    v12["sparse_backend"],
+                    v12["router"],
+                    v12["router_tile"],
+                    v12["tail_sage"],
+                ),
+                ("v1.2", "w4a16", "fp32", 262144, "a", "ieee", 8, 36),
             )
             modern = dry("--profile", "v1.1")
             self.assertEqual(modern["cache_steps"], [6, 8, 10])
@@ -1012,6 +1109,8 @@ class PortableChecks(unittest.TestCase):
                 ["--exact-steps", "0", "1"],
                 ["--probe-start", "2", "--limit", "15"],
                 ["--dense", "0", "1", "2", "2", "15"],
+                ["--profile", "v1.1", "--moe-precision", "int8"],
+                ["--profile", "v1.3", "--router", "base"],
             ):
                 with self.assertRaises(ValueError):
                     dry(*invalid)
@@ -1064,11 +1163,39 @@ class PortableChecks(unittest.TestCase):
                     dry([src], *invalid)
 
     def test_v12_transitions_and_sage(self):
-        from magi2_gb10.runtime.job_spec import cleanup_reason
+        from magi2_gb10.runtime.job_spec import (
+            MAX_INT8_MOE_TOKENS,
+            cleanup_reason,
+            lockstep_cleanup_reason,
+            validate_int8_moe_tokens,
+        )
         from magi2_gb10.runtime.mask_layout import SparseConfig, MaskLayout
+
+        self.assertEqual(MAX_INT8_MOE_TOKENS, 200000)
+        validate_int8_moe_tokens(1)
+        validate_int8_moe_tokens(200000)
+        for bad in (0, -1, 200001, True, False):
+            with self.assertRaises(ValueError):
+                validate_int8_moe_tokens(bad)
+
+        use_int8_step = _load_pure_functions(
+            "src/magi2_gb10/runtime/int8_moe.py", {"use_int8_step"}
+        )["use_int8_step"]
+        self.assertEqual([s for s in range(16) if use_int8_step(s, 16)], list(range(2, 15)))
+        self.assertEqual([s for s in range(3) if use_int8_step(s, 3)], [])
 
         self.assertEqual([i for i in range(16) if cleanup_reason(i, 16, 6 * 2**20)], [2, 4, 15])
         self.assertEqual(cleanup_reason(7, 16, 6 * 2**20 - 1), "low_uma")
+        self.assertEqual(
+            lockstep_cleanup_reason(3, 16, 12 << 20, 7 << 20, 3 << 30), "global_low_memfree"
+        )
+        self.assertIsNone(lockstep_cleanup_reason(3, 16, 12 << 20, 8 << 20, 3 << 30))
+        self.assertIsNone(lockstep_cleanup_reason(3, 16, 12 << 20, 7 << 20, 2 << 30))
+        self.assertEqual(lockstep_cleanup_reason(3, 16, 5 << 20, 10 << 20, 1 << 30), "low_uma")
+        self.assertEqual(
+            [k for k in range(16) if lockstep_cleanup_reason(k, 16, 10 << 20, 10 << 20, 0)],
+            [2, 4, 15],
+        )
         cfg = SparseConfig(
             backend="sage",
             sparse_backend="a",
@@ -1115,6 +1242,9 @@ class PortableChecks(unittest.TestCase):
             self.assertEqual(
                 audit["duplicate_distributions"]["comfy-kitchen"]["versions"], ["0.2.31", "0.2.41"]
             )
+        single = helpers["inventory"]([item("comfy-kitchen", "0.2.41")])
+        self.assertEqual(single["comfy-kitchen"], "0.2.41")
+        self.assertIn("comfy-kitchen", single["record_checks"])
 
     def test_real_reference_mask_and_v10_bytes(self):
         import hashlib

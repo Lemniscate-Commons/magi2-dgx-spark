@@ -1,4 +1,4 @@
-# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.2.0）
+# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.3.0）
 
 [English](README.md) · 简体中文
 
@@ -7,6 +7,26 @@
 在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻、四机 0 新增换出页、0 字节显存泄漏**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p（`720 × 1280`）与 540p（`512 × 896`）15 秒多镜头长片**稳定生成。
 
 > **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
+## v1.3.0 · 受保护 SM121 INT8 MoE、混合 BF16 卷积 SP-4 VAE 与四机同步 UMA 卫生
+
+`v1.3.0` 在保持 `v1.2.0` 注意力策略与 `69.24 GiB/机` 单次常驻（`0 B` 分配增长、`0` 新增换出）不变的基础上，正式合入三项经四机实测签收的系统升级：
+
+1. **受保护 SM121 原生 INT8 路由 MoE（`runtime/int8_moe.py`）**：仅在中间实算步（`2..steps-2`）启用上投影逐行/逐通道 INT8 + 下投影 `K64` absmax INT8，编译至原生 SM121 **`IMMA.16832.S8.S8.SAT`** 指令（`SwiGLU7` 保持 FP32 截断）；首两步（`0, 1`）与末步（`steps-1`）继续保留精确 W4A16。在进入 Step 0 前统一校验 **`200,000` 填充 token 上限**（`validate_int8_moe_tokens`）；超过上限时使用 `--profile v1.2` 或 `--moe-precision w4a16`（最高支持 `262,144` 有效 token）。
+2. **混合 BF16 卷积 / FP32 归一化 SP-4 `Wan2.2_VAE`（`runtime/stage_c_sp4_decode.py`，`--vae-dtype bf16_conv`）**：仅将 `Conv2d/Conv3d` 转为 BF16，残差主路、时序缓存、全局注意力、`RMSNorm` 与分条拼接全部维持 FP32，并将逐潜帧有限值检查合并为单次主机同步（720p 同潜变量 189 帧对比 FP32 实测 **`PSNR = 55.08 dB`**，纯视频解码 720p `62.84 s → 43.51 s`、540p `35.52 s → 24.44 s`）。
+3. **三阶段同步 UMA 卫生与独立 `MemFree` 监控**：在 Stage A/B/C 结束后四机同步回收分配器缓存，新增跨机同步 `global_low_memfree` 保护（全机最小 `MemFree < 8 GiB` 且最大分配器余量 `> 2 GiB`），`telemetry.py` 独立追踪 `min_free`，Rank 0 对实际落盘大文件执行 `fdatasync + POSIX_FADV_DONTNEED`。
+
+以下常驻实测来自等价的 `v1.3-rc` 候选版本四机连续队列（16 步、15 秒请求 / 189 原生帧 @ 12.5 fps、种子 `121`、`0` 新增换出、`0/0` 热降频）；封版提交树的独立短烟测回执另行留档：
+
+| 输入（15 秒 · 12.5 fps · 16 步） | 有效 Token | v1.2.0 常驻 | **v1.3-rc 常驻** | 节省时间 | A / B / C 分段（秒） |
+|---|---:|---:|---:|---:|---|
+| **540p 纯文本** | 87,055 | 9 分 11.65 秒 | **8 分 34.90 秒** | **-36.75 秒 (-6.66%)** | `11.29 / 474.36 / 29.25` |
+| **540p 双肖像参考** | 95,435 | 10 分 19.63 秒 | **9 分 40.70 秒** | **-38.94 秒 (-6.28%)** | `22.85 / 528.79 / 29.06` |
+| **540p 七图五造型** | 112,725 | 12 分 42.75 秒 | **12 分 04.23 秒** | **-38.52 秒 (-5.05%)** | `28.57 / 666.32 / 29.34` |
+| **720p 七图五造型** | 199,509 | 27 分 31.78 秒 | **26 分 41.02 秒** | **-50.76 秒 (-3.07%)** | `29.65 / 1,522.21 / 49.17` |
+
+- **720p 同输入对照 `v1.2.0`**：固定四镜小脸均值 `0.6481 → 0.6521`（`+0.0040`），四处转场零移帧，原始 PCM 余弦 `0.99695`，起音 F1 `0.99237`，同潜变量混合 VAE 对 FP32 实测 `55.08 dB`（`MAE 0.197/255`）。
+- **档位回退**：默认 `--profile v1.3`（`--moe-precision int8 --vae-dtype bf16_conv`）。加 `--profile v1.2` 回退 W4A16 MoE + FP32 VAE，加 `--profile v1.1` 或 `--profile v1.0` 恢复历史配置。逐镜细节与限制见[实测数据](docs/BENCHMARKS.md)与[误差账本](docs/ERROR_BUDGET.md)。
 
 ## v1.2.0 · 四机常驻生成时间
 
@@ -137,7 +157,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET/IB 通信
 ```
 
-### 4. 启动 v1.2 单进程常驻原生 720p（或 540p）推理
+### 4. 启动 v1.3 单进程常驻原生 720p（或 540p）推理
 
 在 rank 0 准备自备首帧图片（如 `inputs/sample-portrait.png`），四台主机同时运行：
 
@@ -146,12 +166,16 @@ bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET
 bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png --dry-run
 
-# 四机原生 720p 15 秒实跑（每机常驻 69.24 GiB，0 新增换出页）：
+# 四机原生 720p 15 秒实跑（v1.3 默认：受保护 INT8 MoE + 混合 BF16 卷积 SP-4 VAE）：
 bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png
 
-# 四机 540p 15 秒实跑（约 15 分 07 秒）：
-bash scripts/run_unified.sh --run-id demo540 --profile v1.0 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
+# 回退 W4A16 MoE + FP32 VAE（或序列超过 200,000 填充 token 时）：
+bash scripts/run_unified.sh --run-id demo720_v12 --profile v1.2 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
+    --image inputs/sample-portrait.png
+
+# 四机 540p 15 秒实跑（纯文本约 8 分 35 秒 / 七图约 12 分 04 秒）：
+bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
     --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 

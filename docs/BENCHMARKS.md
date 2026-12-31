@@ -4,6 +4,38 @@ All measurements below were collected on a four-node NVIDIA DGX Spark (GB10, Bla
 
 ---
 
+## v1.3.0 (v1.3-rc sign-off) · Protected SM121 INT8 MoE & Mixed BF16-Conv SP-4 VAE
+
+All measurements below come from the byte-equivalent `v1.3-rc` candidate running on the four-node GB10 cluster (16 steps, 15 s request / 189 native frames @ 12.5 fps, seed `121`, cache skips `[6, 8, 10]`, W4A16 on steps `0, 1, 15`, protected native INT8 on the 10 active interior steps `2, 3, 4, 5, 7, 9, 11, 12, 13, 14` = `360` routed calls/job/rank, `cuobjdump`-verified `IMMA.16832.S8.S8.SAT` in both `gate_up` and `down` CUBINs, mixed BF16-conv / FP32-norm SP-4 VAE with 1 host finite sync).
+
+### Paired 15-Second Warm Timings vs `v1.2.0`
+
+| Workload | Valid Tokens | A (s) | B (s) | C (s) | v1.3-rc Warm | v1.2.0 Warm | Saved | Min Available / Peak Alloc (GiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 540p text only | 87,055 | 11.293 | 474.359 | 29.251 | **514.904 s (8m 34.90s)** | 551.652 s (9m 11.65s) | -36.748 s (-6.66%) | `30.903 / 74.731` |
+| 540p 2-ref portrait | 95,435 | 22.850 | 528.790 | 29.055 | **580.695 s (9m 40.70s)** | 619.632 s (10m 19.63s) | -38.937 s (-6.28%) | `29.285 / 75.205` |
+| 540p 7-ref five-look | 112,725 | 28.572 | 666.317 | 29.340 | **724.230 s (12m 04.23s)** | 762.747 s (12m 42.75s) | -38.518 s (-5.05%) | `28.390 / 76.230` |
+| **720p 7-ref five-look** | **199,509** | **29.646** | **1,522.205** | **49.170** | **1,601.021 s (26m 41.02s)** | **1,651.778 s (27m 31.78s)** | **-50.757 s (-3.07%)** | **`20.394 / 81.466`** |
+| 720p 1-ref diagnostic | 179,044 | 22.516 | 1,287.710 | 48.855 | 1,359.081 s (22m 39.08s) | — | — | `22.297 / 80.236` |
+
+- **720p 7-ref kernel breakdown (`v1.2.0` → `v1.3-rc`)**: 4-rank mean routed MoE across active INT8 steps dropped from `233.134 s → 192.344 s` (`-40.79 s`, total 4-rank mean routed `304.078 s → 263.821 s`); Stage C video-only decode dropped from `62.840 s → 43.508 s` (`-19.33 s`).
+- **540p 3-job queue residency**: Single `17.49 s` load, `74,374,756,864 B` resident on all four ranks, `0 / 0 / 0 B` growth across all three jobs, `0` new swap-out pages, `64/0` IB channels/fallbacks, `0/0` SW/HW thermal events (`76–78 °C` peak).
+- **720p 2-job queue residency**: Single `17.33 s` load, `74,374,756,864 B` resident, `0 / 0 B` growth across both jobs and the post-queue FP32 decoder audit, `0` new swap-out pages, `136/0` IB logs/fallbacks, `0/0` SW/HW thermal events (`75–78 °C` peak).
+
+### Paired Quality & Decoder Isolation (`v1.3-rc` vs `v1.2.0`)
+
+| Paired Control | Full / Face PSNR (dB) | Raw PCM Cosine | Onset F1 (±40 ms) | Identity / Look Notes |
+|---|---:|---:|---:|---|
+| **720p 7-ref five-look** | `25.73 / 26.17` | **0.99695** | **0.99237** | Fixed 4-look small-face `0.6481 → 0.6521` (`+0.0040`, 103/105); eye/mouth sharpness ratios `0.974–1.070`; 0-frame cut drift |
+| **720p same-latent VAE isolation** (`bf16_conv` vs `fp32`, 189 frames) | **`55.08` raw / `55.11` anchor-restored** | — | — | Worst frame `52.16 dB`, `MAE = 0.1965/255`, max channel delta `22/255`; isolated 4-look SFace delta `+0.00039` |
+| 540p text only | `25.77 / 29.21` | **0.99868** | **0.97959** | Same-frame face cosine `0.9383` (189/189); `0.000 ms` lag |
+| 540p 2-ref portrait | `24.95 / 34.64` | **0.99379** | `0.83761` | Whole-clip SFace median `0.7965 → 0.7776`, p10 `0.6856 → 0.6880`; `0.000 ms` lag (global peak rose `16.62 → 20.06`, raising fixed onset threshold) |
+| 540p 7-ref five-look | `23.72 / 21.02` | `0.98736` | **0.99174** | Fixed 4-look SFace `0.5528 → 0.6025` (`+0.0496`; `+0.0295` on 92 co-detected); look-4 white-entry min dipped `0.1976 → 0.1326` |
+
+- **Known caveats**: Each configuration was measured once on a fixed seed (`121`); single-portrait 720p (`0.5079` 4-look score vs `0.6521` with 7 references) changes framing and wardrobe detail and is kept for style exploration only. Sequences above `200,000` padded tokens require `--profile v1.2` or `--moe-precision w4a16`.
+
+---
+
 ## v1.2 warm integration controls
 
 The three-stage sum uses the maximum per phase across the four ranks. A 15-second, 16-step request emitted 189 frames at 12.5 fps. The previous tables include startup or loading where stated. Those totals use a different clock.
@@ -211,4 +243,4 @@ On GB10 (`273 GB/s` UMA), dynamic activation quantization and padding overhead m
 
 - **Local CI vs Live Cluster**: Portable unit tests (`tests/test_portable.py`) verify module AST imports, safetensors headers, shard staging, `FlatShards` / SP-4 geometry math, and `--dry-run` CLI contracts on CPU-only hosts without PyTorch or CUDA. All GPU/distributed numbers above were collected directly on the 4× GB10 cluster.
 - **No End-to-End Lossless Claim**: Bit-exactness applies specifically to `FlatShards`, streaming Qwen, and `≤ 1 ULP` SP-4 decoding; see [docs/ERROR_BUDGET.md](ERROR_BUDGET.md) for the exact tiering of every component.
-- **No 1080p or 15 s @ 25 fps Result**: Sequences above `200k` tokens have not yet been validated end-to-end.
+- **No 1080p or 15 s @ 25 fps Result**: Sequences above `200,000` padded tokens are rejected pre-Stage-B under the default `v1.3` protected INT8 MoE preset (fallback to `--profile v1.2` / `--moe-precision w4a16` supports up to `262,144` valid tokens, though sequences above `200k` tokens have not yet been validated end-to-end).

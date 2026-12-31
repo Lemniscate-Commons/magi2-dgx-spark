@@ -61,10 +61,19 @@ def inventory(distributions):
             groups.setdefault(normalize(name), []).append(d)
     report = {}
     duplicates = {}
+    record_checks = {}
     for name in PACKAGES:
         group = groups.get(name, [])
         if len(group) < 2:
-            report[name] = group[0].version if group else None
+            if len(group) == 1:
+                report[name] = group[0].version
+                if name in ("comfy-kitchen", "transformers"):
+                    rec = check_record(group[0], name.replace("-", "_"))
+                    record_checks[name] = rec
+                    if rec["checked"] and not rec["matches"]:
+                        report[name] = None
+            else:
+                report[name] = None
             continue
         report[name] = None
         info = {"versions": sorted(d.version for d in group)}
@@ -76,7 +85,10 @@ def inventory(distributions):
                 report[name] = next(iter(matching))
         duplicates[name] = info
     report.update(
-        duplicate_distributions=duplicates, ffmpeg=shutil.which("ffmpeg"), python=sys.version.split()[0]
+        duplicate_distributions=duplicates,
+        record_checks=record_checks,
+        ffmpeg=shutil.which("ffmpeg"),
+        python=sys.version.split()[0],
     )
     return report
 

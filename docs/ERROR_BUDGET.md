@@ -1,5 +1,10 @@
 # 4-Tier Equivalence Ledger, Perceptual QA & Troubleshooting
 
+## v1.3 protected INT8 MoE & mixed BF16-conv SP-4 VAE
+
+- **Protected INT8 MoE (`runtime/int8_moe.py`)**: Classified as a bounded interior-step approximation (Tier 2). Steps `0`, `1`, and `steps-1` remain in fused W4A16; interior steps `2..steps-2` execute row/channel INT8 `gate_up` + `K64` absmax INT8 `down` (`IMMA.16832.S8.S8.SAT`) with FP32 `SwiGLU7` clamping. On the 720p 7-ref control vs `v1.2.0`, full/face PSNR is `25.73 / 26.17 dB`, raw PCM cosine `0.99695`, onset F1 `0.99237`, fixed 4-look small-face `0.6481 → 0.6521` (`+0.0040`), with zero cut-frame drift. On the 540p 2-ref rain control, onset F1 dropped to `0.8376` due to a global peak rise (`16.62 → 20.06`) shifting the relative threshold while maintaining `0.000 ms` lag and `0.99379` PCM cosine. Sequences above `200,000` padded tokens fail fast before Step 0 (`--profile v1.2` or `--moe-precision w4a16` restores W4A16 up to `262,144` valid tokens).
+- **Mixed BF16-conv / FP32-norm SP-4 VAE (`--vae-dtype bf16_conv`)**: Same-latent 189-frame 720p isolation against FP32 Wan2.2 VAE measured **`55.08 dB` raw PSNR** (`55.11 dB` after frame-0 anchor restore, worst frame `52.16 dB`, `MAE = 0.1965/255`, max channel delta `22/255`, isolated 4-look SFace delta `+0.00039`). Residual paths, temporal `feat_cache`, global attention, `RMSNorm`, and SP-4 assembly remain FP32. Pass `--vae-dtype fp32` or `--profile v1.2` for strict `<= 1 ULP` FP32 decoding.
+
 ## v1.2 reproduction
 
 Compare raw latent tensor hashes, uncompressed RGB and PCM on the same prompts, references and seed. Also record worst-rank memory headroom, per-node thermal events and live allocation growth after each queue entry. Distinguish a cache release from a change in live tensor storage. The [integration controls](BENCHMARKS.md) used the same hardware and first frame across drivers. T2V, different frame counts and custom step curves require their own perceptual evaluation.

@@ -6,9 +6,18 @@ import math
 import re
 from pathlib import Path
 
-PRESETS = ("v1.2", "v1.1", "v1.0")
+PRESETS = ("v1.3", "v1.2", "v1.1", "v1.0")
+MAX_INT8_MOE_TOKENS = 200000
 REPO = Path(__file__).resolve().parents[3]
 MEDIA = {"image_path", "video_path", "audio_path"}
+
+
+def validate_int8_moe_tokens(total_tokens: int) -> None:
+    if isinstance(total_tokens, bool) or not isinstance(total_tokens, int) or total_tokens <= 0 or total_tokens > MAX_INT8_MOE_TOKENS:
+        raise ValueError(
+            f"Protected INT8 MoE supports at most {MAX_INT8_MOE_TOKENS} padded tokens (got {total_tokens}). "
+            "Use --profile v1.2 or --moe-precision w4a16 for sequences above 200000 tokens."
+        )
 
 
 def _path(value, directory):
@@ -152,7 +161,8 @@ def resolve_schedule(args):
     if args.limit is None:
         args.limit = count
     last = count - 1
-    current = args.profile == "v1.2"
+    v13 = args.profile == "v1.3"
+    current = args.profile in ("v1.3", "v1.2")
     legacy = args.profile == "v1.0"
     if args.no_sparse:
         args.keep_frac = 1.0
@@ -161,9 +171,13 @@ def resolve_schedule(args):
     if args.attn_backend is None:
         args.attn_backend = "bf16" if legacy else "sage"
     if args.sparse_backend is None:
-        args.sparse_backend = {"v1.2": "a", "v1.1": "c1", "v1.0": "bf16"}[args.profile]
+        args.sparse_backend = {"v1.3": "a", "v1.2": "a", "v1.1": "c1", "v1.0": "bf16"}[args.profile]
     if args.router is None:
         args.router = "ieee" if current else "base"
+    if getattr(args, "moe_precision", None) is None:
+        args.moe_precision = "int8" if v13 else "w4a16"
+    if getattr(args, "vae_dtype", None) is None:
+        args.vae_dtype = "bf16_conv" if v13 else "fp32"
     if args.dense_steps is None:
         args.dense_steps = sorted({*range(min(count, 4)), last})
     if args.exact_steps is None:
@@ -179,7 +193,13 @@ def resolve_schedule(args):
     if legacy and (args.protect_id_refs or args.attn_backend != "bf16" or args.sparse_backend != "bf16"):
         raise ValueError("The v1.0 preset uses BF16 attention")
     if not current and (args.sparse_backend == "a" or args.router != "base" or args.tail_sage):
-        raise ValueError("Use v1.2 for Path 1A, IEEE routing or tail Sage")
+        raise ValueError("Use v1.2 or v1.3 for Path 1A, IEEE routing or tail Sage")
+    if args.moe_precision not in ("int8", "w4a16"):
+        raise ValueError("Unsupported MoE precision")
+    if args.vae_dtype not in ("bf16_conv", "fp32"):
+        raise ValueError("Unsupported VAE decoder dtype")
+    if args.moe_precision == "int8" and (not current or args.router != "ieee" or args.router_tile != 8):
+        raise ValueError("Protected INT8 MoE requires v1.2/v1.3 with IEEE tile-8 routing")
     return args
 
 
@@ -221,4 +241,14 @@ def cleanup_reason(step, count, available_kib):
         return "phase"
     if available_kib is not None and available_kib < 6 * 2**20:
         return "low_uma"
+    return None
+
+
+def lockstep_cleanup_reason(step, count, min_available_kib, min_free_kib, max_slack_bytes):
+    """Cluster-synchronized allocator trim policy for v1.3 UMA hygiene."""
+    base = cleanup_reason(step, count, min_available_kib)
+    if base:
+        return base
+    if min_free_kib is not None and min_free_kib < 8 * 2**20 and max_slack_bytes > 2 * 2**30:
+        return "global_low_memfree"
     return None

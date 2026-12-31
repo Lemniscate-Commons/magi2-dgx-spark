@@ -17,7 +17,11 @@
 # Adapts the Apache-2.0 Wan2.2 Decoder3d forward caching loop
 # (https://github.com/Wan-Video/Wan2.2, wan/modules/vae2_2.py) and its published
 # 48-channel latent statistics for 4-node spatial halo strip decoding on GB10.
-"""Spatially partitioned 4-node SP-4 Wan2.2_VAE FP32 decoder with 4-frame uint8 streaming.
+"""Spatially partitioned 4-node SP-4 Wan2.2_VAE decoder with 4-frame uint8 streaming.
+
+Supports exact FP32 decoding (`mixed=False`) and mixed BF16-convolution / FP32-norm decoding
+(`mixed=True`, leaving residual paths, temporal `feat_cache`, global attention, RMSNorm, and
+SP-4 strip assembly in FP32).
 
 Partitioning assumptions for this exact Wan architecture:
 - Replicates `conv1 -> middle (global AttentionBlock) -> upsamples[0]` identically on all 4 ranks
@@ -184,8 +188,9 @@ def load_decoder_only_wan22(vae_path: Path, device: torch.device) -> tuple[WanVA
     model.conv2.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
     model.encoder = nn.Identity()
     model.conv1 = nn.Identity()
-    with open(vae_path, "rb") as f:
-        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        with open(vae_path, "rb") as f:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
     mean = torch.tensor(WAN22_MEAN, dtype=torch.float32, device=device)
     std = torch.tensor(WAN22_STD, dtype=torch.float32, device=device)
     return model, [mean, 1.0 / std]
@@ -288,10 +293,13 @@ def decode_video_sp4(
     device: torch.device,
     vae_path: Path,
     tail_dup: int = 0,
+    mixed: bool = False,
 ) -> tuple[Optional[np.ndarray], dict]:
-    """Decode video latent [C=48, T, H_lat, W_lat] across 4 ranks using exact SP-4 Wan2.2_VAE FP32.
+    """Decode video latent [C=48, T, H_lat, W_lat] across 4 ranks using SP-4 Wan2.2_VAE.
 
-    Streams 1 latent frame (= 1 or 4 RGB frames) at a time directly to uint8 on CPU.
+    When `mixed=True`, Conv2d/Conv3d layers run in BF16 while residual paths, temporal cache,
+    attention, RMSNorm, and SP-4 strip assembly remain in FP32. Streams 1 latent frame
+    (= 1 or 4 RGB frames) at a time directly to uint8 on CPU.
     Returns (frames [T_rgb + tail_dup, H_rgb, W_rgb, 3] uint8 on rank 0 else None, stats).
     """
     assert dist.is_initialized() and dist.get_world_size() == 4
@@ -314,8 +322,35 @@ def decode_video_sp4(
     if not torch.isfinite(z).all():
         raise ValueError("Nonfinite input latents")
 
-    # Load decoder-only Wan2.2_VAE FP32 (~2.22 GiB)
+    # Load decoder-only Wan2.2_VAE (~2.22 GiB FP32; optionally cast Conv2d/Conv3d to BF16)
     vae_model, scale = load_decoder_only_wan22(vae_path, device)
+    audit = {"conv_layers": 0, "norm_layers": 0, "conv_calls": 0, "norm_calls": 0}
+    if mixed:
+        # Residual path, temporal cache, attention, RMSNorm, and SP-4 assembly remain FP32.
+        def bf_inputs(_module, inputs):
+            return tuple(x.bfloat16() if isinstance(x, torch.Tensor) else x for x in inputs)
+
+        def cast_output(_module, _inputs, out):
+            if out.dtype != torch.bfloat16:
+                raise RuntimeError("Convolution did not produce bfloat16")
+            audit["conv_calls"] += 1
+            return out.float()
+
+        def fp_inputs(module, inputs):
+            if inputs[0].dtype != torch.float32 or module.gamma.dtype != torch.float32:
+                raise RuntimeError("RMS normalization is not float32")
+            audit["norm_calls"] += 1
+
+        for sub in (vae_model.conv2, vae_model.decoder):
+            for layer in sub.modules():
+                if isinstance(layer, (nn.Conv2d, nn.Conv3d)):
+                    layer.to(dtype=torch.bfloat16)
+                    layer.register_forward_pre_hook(bf_inputs)
+                    layer.register_forward_hook(cast_output)
+                    audit["conv_layers"] += 1
+                elif type(layer).__name__ == "RMSNorm":
+                    layer.register_forward_pre_hook(fp_inputs)
+                    audit["norm_layers"] += 1
     torch.cuda.synchronize()
     t_loaded = time.perf_counter()
 
@@ -343,6 +378,7 @@ def decode_video_sp4(
     native = 1 + 4 * (T_lat - 1)
     frames_out = np.empty((native + tail_dup, H_lat * 16, W_lat * 16, 3), np.uint8) if rank == 0 else None
     offset = 0
+    flags = torch.empty(T_lat, device=device, dtype=torch.int32)
     for i in range(T_lat):
         x_chunk = x_all[:, :, i : i + 1, :, :]
         y_strip = _decoder_step_sp4(
@@ -361,10 +397,7 @@ def decode_video_sp4(
             y_core = y_strip[0, :, :, :, trim_lo : trim_lo + core_px]
         del y_strip
 
-        bad = (~torch.isfinite(y_core).all()).int()
-        dist.all_reduce(bad, op=dist.ReduceOp.MAX)
-        if bad.item():
-            raise ValueError(f"Nonfinite SP-4 VAE output at latent frame {i} rank {rank}")
+        flags[i] = (~torch.isfinite(y_core).all()).int()
 
         # Exact match to stage_c_decode.py uint8 conversion (clamped [-1, 1])
         u8_strip = (
@@ -412,6 +445,12 @@ def decode_video_sp4(
             offset += t_out
         del gather_list, x_chunk
 
+    dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+    if flags.amax().item():
+        bad_idx = torch.nonzero(flags).flatten().tolist()
+        raise ValueError(f"Nonfinite SP-4 VAE output at latent frames {bad_idx}")
+    if mixed and not (audit["conv_calls"] and audit["norm_calls"]):
+        raise RuntimeError("Missing convolution or normalization checks")
     torch.cuda.synchronize()
     t_decoded = time.perf_counter()
 
@@ -437,7 +476,10 @@ def decode_video_sp4(
         raise RuntimeError("Invalid assembled shape")
     stats = {
         "decoder": "wan_sp4",
-        "dtype": "torch.float32",
+        "dtype": "bf16_conv_fp32_norm" if mixed else "torch.float32",
+        "dtype_audit": audit,
+        "host_finite_syncs": 1,
+        "checked_latents": int(T_lat),
         "split_dim": "H" if split_dim == 3 else "W",
         "strips": strips,
         "load_s": round(t_loaded - t0, 3),
