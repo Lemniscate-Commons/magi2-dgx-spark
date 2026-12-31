@@ -656,7 +656,9 @@ class PortableChecks(unittest.TestCase):
                     p.bounded_calls.append((True, 36.0))
                 if kind == "sparse_a":
                     p.device_bounds.append(FakeTensor())
-            observed["steps"].append((self._sparse_plan.step, self._magcache.step, self._eps[0].step))
+            observed["steps"].append(
+                (self._sparse_plan.step, None if self._magcache is None else self._magcache.step, self._eps[0].step)
+            )
             return FakeTensor(1)
 
         class FakeSM:
@@ -716,7 +718,8 @@ class PortableChecks(unittest.TestCase):
                 return self.cfg.enabled and self.step not in self.cfg.dense_steps
 
         class FakeCacheState:
-            def __init__(self, _cfg):
+            def __init__(self, cfg):
+                self.cfg = cfg
                 self.step = -1
                 self.history = []
                 self.freed = False
@@ -748,10 +751,14 @@ class PortableChecks(unittest.TestCase):
                 cache,
                 limit,
                 schedule=None,
+                *,
+                solver="euler",
             ):
                 observed["anchors"].append(first_frame is not None)
+                observed.setdefault("solvers", []).append((solver, steps, limit, cache.cfg.enabled))
                 for _ in range(limit):
-                    cache.history.append({"skipped": False})
+                    if cache.cfg.enabled:
+                        cache.history.append({"skipped": False})
                     net_fn()
                 return video, audio
 
@@ -845,7 +852,7 @@ class PortableChecks(unittest.TestCase):
                 "versions": {},
                 "usage": lambda: (32 * 2**20, 10),
                 "snap": lambda: dict(pswpout=10, allocated=1024, reserved=2048),
-                "prepare": lambda *_args: {},
+                "prepare": lambda *_args: observed.setdefault("prepare_flags", []).append(_args[-1]) or {},
                 "sm": FakeSM,
                 "cx7_ring": SimpleNamespace(install=lambda _p: None),
                 "flow": FakeFlow,
@@ -1022,6 +1029,34 @@ class PortableChecks(unittest.TestCase):
                 unified_resident.run_resident(over_w4a16, deps=deps_over_cap)
             self.assertEqual(len(observed["steps"]), 2)
 
+            # v1.4 draft partial probe (--limit 2) MUST keep MagCache disabled, sync EP.total_steps=10,
+            # and pre-warm rotation12 via prepare(..., True).
+            observed["steps"].clear()
+            observed["solvers"].clear()
+            observed["prepare_flags"].clear()
+            draft_probe = unified_resident.parse_args(
+                [
+                    "--config",
+                    str(cfg),
+                    "--profile",
+                    "v1.4",
+                    "--preset",
+                    "draft",
+                    "--run-dir",
+                    str(root / "draft_probe"),
+                    "--limit",
+                    "2",
+                    "--no-replace-frame0",
+                ]
+            )
+            with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
+                draft_res = unified_resident.run_resident(draft_probe, deps=deps)
+            self.assertEqual(observed["prepare_flags"], [True])
+            self.assertEqual(observed["solvers"], [("unipc2", 10, 2, False)])
+            self.assertEqual(observed["ep_config"], ("int8", 10))
+            self.assertEqual(observed["steps"], [(0, None, 0), (1, None, 1)])
+            self.assertEqual(draft_res["timings"]["comparable_group"], "draft-u10")
+
             # Reusing a non-empty run directory must fail fast.
             with patch.dict(os.environ, {"WORLD_SIZE": "4"}):
                 with self.assertRaises(RuntimeError):
@@ -1045,6 +1080,11 @@ class PortableChecks(unittest.TestCase):
             self.assertEqual(
                 (
                     latest["profile"],
+                    latest["preset"],
+                    latest["solver"],
+                    latest["comparable_group"],
+                    latest["local_q_bf16"],
+                    latest["peer_qk"],
                     latest["moe_precision"],
                     latest["vae_dtype"],
                     latest["max_padded_tokens"],
@@ -1053,7 +1093,46 @@ class PortableChecks(unittest.TestCase):
                     latest["router_tile"],
                     latest["tail_sage"],
                 ),
-                ("v1.3", "int8", "bf16_conv", 200000, "a", "ieee", 8, 36),
+                ("v1.4", "quality", "euler", "quality-e16", True, True, "int8", "bf16_conv", 200000, "a", "ieee", 8, 36),
+            )
+            draft = dry("--preset", "draft")
+            self.assertEqual(
+                (
+                    draft["profile"],
+                    draft["preset"],
+                    draft["solver"],
+                    draft["steps"],
+                    draft["cache_steps"],
+                    draft["dense_steps"],
+                    draft["exact_steps"],
+                    draft["comparable_group"],
+                    draft["local_q_bf16"],
+                    draft["peer_qk"],
+                    draft["moe_precision"],
+                    draft["vae_dtype"],
+                    draft["tail_sage"],
+                ),
+                ("v1.4", "draft", "unipc2", 10, [], [0, 1, 9], [0, 1, 9], "draft-u10", True, True, "int8", "bf16_conv", 36),
+            )
+            u12 = dry("--preset", "custom", "--solver", "unipc2", "--steps", "12")
+            self.assertEqual((u12["steps"], u12["dense_steps"], u12["cache_steps"]), (12, [0, 1, 2, 11], []))
+            e10 = dry("--preset", "custom", "--allow-uncalibrated", "--solver", "euler", "--steps", "10", "--dense", "0", "1", "9")
+            self.assertEqual((e10["solver"], e10["steps"], e10["dense_steps"], e10["cache_steps"]), ("euler", 10, [0, 1, 9], []))
+            v13 = dry("--profile", "v1.3")
+            self.assertEqual(
+                (
+                    v13["profile"],
+                    v13["local_q_bf16"],
+                    v13["peer_qk"],
+                    v13["moe_precision"],
+                    v13["vae_dtype"],
+                    v13["max_padded_tokens"],
+                    v13["sparse_backend"],
+                    v13["router"],
+                    v13["router_tile"],
+                    v13["tail_sage"],
+                ),
+                ("v1.3", False, False, "int8", "bf16_conv", 200000, "a", "ieee", 8, 36),
             )
             v12 = dry("--profile", "v1.2")
             self.assertEqual(
@@ -1111,6 +1190,14 @@ class PortableChecks(unittest.TestCase):
                 ["--dense", "0", "1", "2", "2", "15"],
                 ["--profile", "v1.1", "--moe-precision", "int8"],
                 ["--profile", "v1.3", "--router", "base"],
+                ["--steps", "10"],
+                ["--preset", "draft", "--cache-steps", "4", "6"],
+                ["--preset", "draft", "--steps", "12"],
+                ["--preset", "custom", "--solver", "unipc2", "--steps", "10", "--cache-steps", "4", "6"],
+                ["--preset", "custom", "--solver", "euler", "--steps", "10"],
+                ["--preset", "custom", "--solver", "unipc2", "--steps", "8"],
+                ["--profile", "v1.3", "--preset", "draft"],
+                ["--profile", "v1.3", "--solver", "unipc2"],
             ):
                 with self.assertRaises(ValueError):
                     dry(*invalid)
@@ -1138,7 +1225,20 @@ class PortableChecks(unittest.TestCase):
             self.assertEqual([x["effective_protection"] for x in arr], [False, True, True])
             self.assertEqual((arr[0]["width"], arr[0]["height"], arr[0]["frames"]), (512, 896, 65))
             self.assertIsNone(arr[0]["image"])
-            custom = dry([src], "--step-schedule", "1", "0.8", "0.4", "0.15", "0", "--tail-sage", "0")[0]
+            custom = dry(
+                [src],
+                "--preset",
+                "custom",
+                "--allow-uncalibrated",
+                "--step-schedule",
+                "1",
+                "0.8",
+                "0.4",
+                "0.15",
+                "0",
+                "--tail-sage",
+                "0",
+            )[0]
             self.assertEqual(custom["steps"], 4)
             self.assertEqual(custom["cache_steps"], [])
             self.assertEqual(custom["measured_indices"], [0, 1, 2, 3])
@@ -1155,8 +1255,8 @@ class PortableChecks(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     dry(invalid)
             for invalid in [
-                ("--step-schedule", "1", ".6", ".6", "0"),
-                ("--steps", "0"),
+                ("--preset", "custom", "--allow-uncalibrated", "--step-schedule", "1", ".6", ".6", "0"),
+                ("--preset", "custom", "--allow-uncalibrated", "--steps", "0"),
                 ("--cache-steps", "10", "11"),
             ]:
                 with self.assertRaises(ValueError):
@@ -1182,7 +1282,21 @@ class PortableChecks(unittest.TestCase):
             "src/magi2_gb10/runtime/int8_moe.py", {"use_int8_step"}
         )["use_int8_step"]
         self.assertEqual([s for s in range(16) if use_int8_step(s, 16)], list(range(2, 15)))
+        self.assertEqual([s for s in range(10) if use_int8_step(s, 10)], list(range(2, 9)))
         self.assertEqual([s for s in range(3) if use_int8_step(s, 3)], [])
+
+        # Pure-math UniPC2 paired log-SNR invariant check (no torch required).
+        import math as _math
+
+        coupled = _load_pure_functions(
+            "src/magi2_gb10/runtime/unipc.py", {"coupled_audio_sigma"}, {"math": _math}
+        )["coupled_audio_sigma"]
+        self.assertEqual(coupled(1.0, 7.0, 3.0)[0], 1.0)
+        self.assertEqual(coupled(0.0, 7.0, 3.0)[0], 0.0)
+        sa, _ = coupled(7.0 / 22.0, 7.0, 3.0)
+        self.assertAlmostEqual(sa, 1.0 / 6.0, places=7)
+        with self.assertRaises(ValueError):
+            coupled(float("nan"), 7.0, 3.0)
 
         self.assertEqual([i for i in range(16) if cleanup_reason(i, 16, 6 * 2**20)], [2, 4, 15])
         self.assertEqual(cleanup_reason(7, 16, 6 * 2**20 - 1), "low_uma")

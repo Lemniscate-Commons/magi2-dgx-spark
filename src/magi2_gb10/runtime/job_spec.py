@@ -6,7 +6,12 @@ import math
 import re
 from pathlib import Path
 
-PRESETS = ("v1.3", "v1.2", "v1.1", "v1.0")
+PROFILES = ("v1.4", "v1.3", "v1.2", "v1.1", "v1.0")
+PRESETS = ("quality", "draft", "custom")
+SOLVERS = ("euler", "unipc2")
+V14_PROFILES = ("v1.4",)
+V13_PLUS = ("v1.4", "v1.3")
+V12_PLUS = ("v1.4", "v1.3", "v1.2")
 MAX_INT8_MOE_TOKENS = 200000
 REPO = Path(__file__).resolve().parents[3]
 MEDIA = {"image_path", "video_path", "audio_path"}
@@ -141,8 +146,58 @@ def queue(args):
 
 
 def resolve_schedule(args):
+    if args.profile not in PROFILES:
+        raise ValueError(f"Unsupported profile: {args.profile}")
+    v14 = args.profile in V14_PROFILES
+    v13_plus = args.profile in V13_PLUS
+    v12_plus = args.profile in V12_PLUS
+    legacy = args.profile == "v1.0"
+
+    raw_preset = getattr(args, "preset", None)
+    raw_solver = getattr(args, "solver", None)
+    raw_steps = args.steps
     custom = args.step_schedule
+    allow_uncalibrated = bool(getattr(args, "allow_uncalibrated", False))
+
+    if not v14:
+        if raw_preset is not None and raw_preset != "quality":
+            raise ValueError("--preset draft/custom is only supported with --profile v1.4 or later")
+        if raw_solver is not None and raw_solver != "euler":
+            raise ValueError("Paired UniPC2 solver requires --profile v1.4 or later")
+        args.preset = "quality"
+        args.solver = "euler"
+    else:
+        args.preset = raw_preset or "quality"
+        if args.preset not in PRESETS:
+            raise ValueError(f"Unsupported preset: {args.preset}")
+        if args.preset == "quality":
+            if raw_solver is not None or raw_steps is not None or custom is not None:
+                raise ValueError(
+                    "Named preset 'quality' locks Euler 16-step schedule. "
+                    "Pass --preset custom (and --allow-uncalibrated if needed) to override."
+                )
+            args.solver = "euler"
+            args.steps = 16
+        elif args.preset == "draft":
+            if raw_solver is not None or raw_steps is not None or custom is not None:
+                raise ValueError(
+                    "Named preset 'draft' locks paired UniPC2 10-step schedule. "
+                    "Pass --preset custom (and --allow-uncalibrated if needed) to override."
+                )
+            if args.cache_steps:
+                raise ValueError("Named preset 'draft' disables MagCache (--cache-steps must be empty)")
+            args.solver = "unipc2"
+            args.steps = 10
+            args.cache_steps = []
+        else:
+            args.solver = raw_solver or "euler"
+
+    if args.solver not in SOLVERS:
+        raise ValueError(f"Unsupported solver: {args.solver}")
+
     if custom is not None:
+        if args.solver == "unipc2":
+            raise ValueError("Paired UniPC2 uses its native log-SNR grid and cannot use --step-schedule")
         if args.steps is not None and args.steps != len(custom) - 1:
             raise ValueError("steps must match the number of schedule intervals")
         if (
@@ -154,16 +209,24 @@ def resolve_schedule(args):
             raise ValueError("The unshifted schedule must descend from 1 to 0")
         args.steps = len(custom) - 1
     if args.steps is None:
-        args.steps = 16
+        args.steps = 10 if args.solver == "unipc2" else 16
     count = args.steps
     if count <= 0:
         raise ValueError("A positive step count is required")
+
+    if v14 and args.preset == "custom":
+        is_uncalibrated = (
+            (args.solver == "euler" and (count != 16 or custom is not None))
+            or (args.solver == "unipc2" and count not in (10, 12))
+        )
+        if is_uncalibrated and not allow_uncalibrated:
+            raise ValueError(
+                f"Uncalibrated schedule (solver={args.solver}, steps={count}) requires --allow-uncalibrated"
+            )
+
     if args.limit is None:
         args.limit = count
     last = count - 1
-    v13 = args.profile == "v1.3"
-    current = args.profile in ("v1.3", "v1.2")
-    legacy = args.profile == "v1.0"
     if args.no_sparse:
         args.keep_frac = 1.0
     if args.keep_frac == 1.0:
@@ -171,35 +234,58 @@ def resolve_schedule(args):
     if args.attn_backend is None:
         args.attn_backend = "bf16" if legacy else "sage"
     if args.sparse_backend is None:
-        args.sparse_backend = {"v1.3": "a", "v1.2": "a", "v1.1": "c1", "v1.0": "bf16"}[args.profile]
+        args.sparse_backend = {"v1.4": "a", "v1.3": "a", "v1.2": "a", "v1.1": "c1", "v1.0": "bf16"}[args.profile]
     if args.router is None:
-        args.router = "ieee" if current else "base"
+        args.router = "ieee" if v12_plus else "base"
     if getattr(args, "moe_precision", None) is None:
-        args.moe_precision = "int8" if v13 else "w4a16"
+        args.moe_precision = "int8" if v13_plus else "w4a16"
     if getattr(args, "vae_dtype", None) is None:
-        args.vae_dtype = "bf16_conv" if v13 else "fp32"
+        args.vae_dtype = "bf16_conv" if v13_plus else "fp32"
     if args.dense_steps is None:
-        args.dense_steps = sorted({*range(min(count, 4)), last})
+        if args.solver == "unipc2":
+            if count <= 10:
+                args.dense_steps = sorted({*range(min(count, 2)), last})
+            elif count <= 12:
+                args.dense_steps = sorted({*range(min(count, 3)), last})
+            else:
+                args.dense_steps = sorted({*range(min(count, 4)), last})
+        else:
+            args.dense_steps = sorted({*range(min(count, 4)), last})
     if args.exact_steps is None:
         args.exact_steps = sorted({*range(min(count, 2)), last})
     if args.tail_sage is None:
-        args.tail_sage = 36 if current and count > 2 and args.attn_backend == "sage" else 0
+        args.tail_sage = 36 if v12_plus and count > 2 and args.attn_backend == "sage" else 0
     if args.protect_id_refs is None:
         args.protect_id_refs = not legacy and not args.protect_all_refs and args.keep_frac < 1
     if args.cache_steps is None:
-        args.cache_steps = (
-            ([6, 8, 10, 12] if legacy else [6, 8, 10]) if count == 16 and custom is None else []
-        )
+        if args.solver == "unipc2":
+            args.cache_steps = []
+        else:
+            args.cache_steps = (
+                ([6, 8, 10, 12] if legacy else [6, 8, 10]) if count == 16 and custom is None else []
+            )
+    if args.solver == "unipc2" and args.cache_steps:
+        raise ValueError("UniPC2 multistep state is incompatible with MagCache (--cache-steps must be empty)")
     if legacy and (args.protect_id_refs or args.attn_backend != "bf16" or args.sparse_backend != "bf16"):
         raise ValueError("The v1.0 preset uses BF16 attention")
-    if not current and (args.sparse_backend == "a" or args.router != "base" or args.tail_sage):
-        raise ValueError("Use v1.2 or v1.3 for Path 1A, IEEE routing or tail Sage")
+    if not v12_plus and (args.sparse_backend == "a" or args.router != "base" or args.tail_sage):
+        raise ValueError("Use v1.2, v1.3 or v1.4 for Path 1A, IEEE routing or tail Sage")
     if args.moe_precision not in ("int8", "w4a16"):
         raise ValueError("Unsupported MoE precision")
     if args.vae_dtype not in ("bf16_conv", "fp32"):
         raise ValueError("Unsupported VAE decoder dtype")
-    if args.moe_precision == "int8" and (not current or args.router != "ieee" or args.router_tile != 8):
-        raise ValueError("Protected INT8 MoE requires v1.2/v1.3 with IEEE tile-8 routing")
+    if args.moe_precision == "int8" and (not v12_plus or args.router != "ieee" or args.router_tile != 8):
+        raise ValueError("Protected INT8 MoE requires v1.2+ with IEEE tile-8 routing")
+    args.local_q_bf16 = v14
+    args.peer_qk = v14
+    if v14 and args.preset == "quality":
+        args.comparable_group = "quality-e16"
+    elif v14 and args.preset == "draft":
+        args.comparable_group = "draft-u10"
+    elif v14:
+        args.comparable_group = f"custom-{args.solver}-{count}"
+    else:
+        args.comparable_group = f"legacy-{args.profile}-{args.solver}-{count}"
     return args
 
 
@@ -223,6 +309,8 @@ def _validate_args(args, spec):
     if args.shard_dense and args.split_dtype != "bf16":
         raise ValueError("Dense sharding requires BF16 split weights")
     skips = set(args.cache_steps)
+    if getattr(args, "solver", "euler") == "unipc2" and skips:
+        raise ValueError("UniPC2 multistep state is incompatible with MagCache")
     if n == 16 and args.profile != "v1.0" and not skips.issubset({6, 8, 10}):
         raise ValueError("The calibrated 16-step profile permits skips only at 6, 8 and 10")
     if (

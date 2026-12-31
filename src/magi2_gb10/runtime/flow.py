@@ -6,7 +6,39 @@ from magi2_gb10.runtime.snapshot import feedback
 
 
 @torch.no_grad()
-def run(model, seq, video, audio, first_frame, steps, video_shift, audio_shift, cache, limit, schedule=None):
+def run(
+    model,
+    seq,
+    video,
+    audio,
+    first_frame,
+    steps,
+    video_shift,
+    audio_shift,
+    cache,
+    limit,
+    schedule=None,
+    *,
+    solver="euler",
+):
+    if solver == "unipc2":
+        from magi2_gb10.runtime import unipc
+
+        return unipc.run_unipc2(
+            model,
+            seq,
+            video,
+            audio,
+            first_frame,
+            steps,
+            video_shift,
+            audio_shift,
+            cache,
+            limit,
+            schedule=schedule,
+        )
+    if solver != "euler":
+        raise ValueError(f"Unsupported solver: {solver}")
     if not 0 < limit <= steps:
         raise ValueError("Invalid diffusion grid")
     if schedule is None:
@@ -39,9 +71,11 @@ def run(model, seq, video, audio, first_frame, steps, video_shift, audio_shift, 
         vv, va = seq.forward(model, video, ts, audio, audio_t=float(at[i]))
         if cache.cfg.enabled:
             row = cache.history[-1]
-            assert row["step"] == i
+            if row["step"] != i:
+                raise RuntimeError("MagCache history step mismatch")
             if row["skipped"]:
-                assert active is not None and used is None
+                if active is None or used is not None:
+                    raise RuntimeError("Invalid MagCache skip transition")
                 used = vv.clone()
             else:
                 raw = vv
@@ -55,7 +89,8 @@ def run(model, seq, video, audio, first_frame, steps, video_shift, audio_shift, 
         video = hold(video - vv * (vt[i] - vt[i + 1]).to(video.device))
         audio = audio - va * (at[i] - at[i + 1]).to(audio.device)
         del vv, va
-    assert used is None
+    if used is not None:
+        raise RuntimeError("Unresolved MagCache skip at end of trajectory")
     return video, audio
 
 

@@ -19,6 +19,11 @@ class StepProfile:
         for name in ("pre", "post_and_pre", "post_mix"):
             self.wrap(p0, name, "mhc")
         self.wrap(sparse, "sparse_attention_with_sinks", "flash")
+        from magi2_gb10.runtime import local_q
+
+        self.wrap(local_q, "flash_with_sinks_local", "flash")
+        self.wrap(local_q, "issue_kv_gather", "kv_issue")
+        self.wrap(local_q, "wait_kv_gather", "kv_wait")
         for layer in net.block.layers:
             self.wrap(layer.attention, "forward", "attention")
             self.wrap(
@@ -61,9 +66,15 @@ class StepProfile:
         for kind, parent, start, end in self.spans:
             dt = start.elapsed_time(end)
             ms[kind + "_ms"] += dt
-            if kind == "comm" and parent != "other":
+            if kind in ("kv_issue", "kv_wait"):
+                ms["comm_ms"] += dt
+                if parent != "other":
+                    ms[parent + "_ms"] -= dt
+            elif kind == "comm" and parent != "other":
                 ms[parent + "_ms"] -= dt
         ms["attention_calls"] = sum(k == "attention" for k, *_ in self.spans)
         ms["flash_calls"] = sum(k == "flash" for k, *_ in self.spans)
+        ms["kv_async_calls"] = sum(k == "kv_issue" for k, *_ in self.spans)
+        ms["kv_wait_calls"] = sum(k == "kv_wait" for k, *_ in self.spans)
         self.spans.clear()
         return dict(ms)

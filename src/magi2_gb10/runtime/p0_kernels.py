@@ -414,6 +414,8 @@ def transformer_forward(self, x, text, coords, modality, time_features, valid):
     ctx.sparse_plan = getattr(self, "_sparse_plan", None)
     ctx.consume_scratch = not torch.is_grad_enabled()
     ctx.fast_norm = getattr(self, "fast_norm", False)
+    ctx.local_q_bf16 = getattr(self, "local_q_bf16", False)
+    ctx.peer_qk = getattr(self, "peer_qk", False)
     sorted_modality = modality[ctx.perm]
     hidden = chunked_pre_adapter(self.pre_adapter, x[ctx.perm], text, sorted_modality)
     hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)
@@ -563,6 +565,22 @@ def attention(self, x, rope, ctx):
     from inference.model import magi2 as m
 
     rows, H, G, D = len(x), self.num_heads_q, self.num_heads_kv, self.head_dim
+    plan: Optional[SparsePlan] = getattr(ctx, "sparse_plan", None)
+    if plan is not None:
+        plan.layer_index = self.layer_index
+    kind = "dense_bf16" if plan is None else plan.kind()
+    fused = os.getenv("MAGI_FUSE_QK", "1") == "1"
+    if (
+        kind == "dense_bf16"
+        and fused
+        and getattr(ctx, "local_q_bf16", False)
+        and getattr(ctx, "fast_norm", False)
+        and (H, G, D) == (64, 8, 128)
+    ):
+        from magi2_gb10.runtime.local_q import local_bf16_attention
+
+        return local_bf16_attention(self, x, rope, ctx)
+
     if getattr(ctx, "fast_norm", False):
         from magi2_gb10.runtime.pointwise import attention_inputs
 
@@ -576,12 +594,12 @@ def attention(self, x, rope, ctx):
             z[sl] = ns
             gate[sl] = self.linear_g(ns.float(), sz).sigmoid()
             del ns
-    fused = os.getenv("MAGI_FUSE_QK", "1") == "1"
+    use_peer = fused and getattr(ctx, "peer_qk", False)
     if fused:
         from magi2_gb10.runtime.qk96 import pack
 
         h, g = H // 4, G // 4
-        packed = pack(self, self.linear_qkv(z, ctx.sizes), ctx, rope)
+        packed = pack(self, self.linear_qkv(z, ctx.sizes), ctx, rope, peer=use_peer)
         del z
     else:
         qkv_proj = self.linear_qkv(z, ctx.sizes)
@@ -596,28 +614,29 @@ def attention(self, x, rope, ctx):
         h, g = H // 4, G // 4
         packed = torch.cat((q.view(rows, 4, h, D), k.view(rows, 4, g, D), v.view(rows, 4, g, D)), dim=2)
         del q, k, v
-    all_heads = parallel.seq_to_head(packed.flatten(1, 2))
+    all_heads = (
+        parallel.seq_to_head(packed, peer=True)
+        if use_peer
+        else parallel.seq_to_head(packed.flatten(1, 2))
+    )
     del packed
     q, k, v = all_heads[: ctx.valid].split([h, g, g], 1)
     # Ulysses returns strided views with contiguous head dimensions.
     # Keep those views, as in the baseline. Padding copies only K/V if needed.
     del all_heads
     sinks = self.sinks.chunk(4)[parallel.rank()]
-    plan: Optional[SparsePlan] = getattr(ctx, "sparse_plan", None)
-    if plan is not None:
-        plan.layer_index = self.layer_index
     y = sparse.sparse_attention_with_sinks(q, k, v, sinks, plan, D**-0.5)
     del q, k, v
     if len(y) < rows * 4:
         y = F.pad(y, (0, 0, 0, 0, 0, rows * 4 - len(y)))
     if len(y) != rows * 4:
         raise ValueError("Incorrect Ulysses output length")
-    out = parallel.head_to_seq(y)
+    out = parallel.head_to_seq(y, peer=use_peer) if use_peer else parallel.head_to_seq(y)
     del y
     if fused:
         from magi2_gb10.runtime.qk96 import gate as apply_gate
 
-        return self.linear_proj(apply_gate(out, gate, ctx).flatten(1), ctx.sizes)
+        return self.linear_proj(apply_gate(out, gate, ctx, peer=use_peer).flatten(1), ctx.sizes)
     z = torch.empty_like(out)
     for i in range(0, rows, 4096):
         sl = slice(i, i + 4096)

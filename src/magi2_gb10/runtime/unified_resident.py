@@ -24,6 +24,11 @@ from types import SimpleNamespace
 
 from magi2_gb10.runtime.job_spec import (
     MAX_INT8_MOE_TOKENS,
+    PRESETS,
+    PROFILES,
+    SOLVERS,
+    V12_PLUS,
+    V13_PLUS,
     _validate_args,
     cleanup_reason,
     lockstep_cleanup_reason,
@@ -126,18 +131,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--no-shard-dense", dest="shard_dense", action="store_false")
     ap.add_argument("--split-dtype", choices=("bf16", "mxfp8"), default="bf16")
-    ap.add_argument("--profile", choices=("v1.3", "v1.2", "v1.1", "v1.0"), default="v1.3")
+    ap.add_argument("--profile", choices=PROFILES, default="v1.4")
+    ap.add_argument(
+        "--preset",
+        choices=PRESETS,
+        default=None,
+        help="v1.4+ schedule preset (quality=Euler-16 default, draft=UniPC2-10 preview, custom=expert overrides)",
+    )
+    ap.add_argument(
+        "--solver",
+        choices=SOLVERS,
+        default=None,
+        help="Flow integrator (euler or unipc2; requires --preset custom on v1.4+)",
+    )
+    ap.add_argument(
+        "--allow-uncalibrated",
+        action="store_true",
+        default=False,
+        help="Permit uncalibrated step counts or schedules under --preset custom",
+    )
     ap.add_argument(
         "--moe-precision",
         choices=("int8", "w4a16"),
         default=None,
-        help="Interior-step routed MoE precision (v1.3 default: int8; <=v1.2 default: w4a16)",
+        help="Interior-step routed MoE precision (v1.3+ default: int8, <=200,000 padded tokens for both quality & draft; <=v1.2 default: w4a16)",
     )
     ap.add_argument(
         "--vae-dtype",
         choices=("bf16_conv", "fp32"),
         default=None,
-        help="SP-4 Wan2.2 VAE decoder mode (v1.3 default: bf16_conv; <=v1.2 default: fp32)",
+        help="SP-4 Wan2.2 VAE decoder mode (v1.3+ default: bf16_conv; <=v1.2 default: fp32)",
     )
     ap.add_argument("--attn-backend", choices=("sage", "bf16"), default=None)
     ap.add_argument("--sparse-backend", choices=("a", "c1", "bf16"), default=None)
@@ -271,10 +294,35 @@ def _load_runtime_deps() -> dict:
 
 
 def _summary(args, name, spec, output):
+    cfg_payload = dict(
+        profile=args.profile,
+        preset=args.preset,
+        solver=args.solver,
+        steps=args.steps,
+        step_schedule=args.step_schedule,
+        dense_steps=args.dense_steps,
+        exact_steps=args.exact_steps,
+        cache_steps=args.cache_steps,
+        local_q_bf16=args.local_q_bf16,
+        peer_qk=args.peer_qk,
+        moe_precision=args.moe_precision,
+        vae_dtype=args.vae_dtype,
+        keep_frac=args.keep_frac,
+        attn_backend=args.attn_backend,
+        sparse_backend=args.sparse_backend,
+        tail_sage=args.tail_sage,
+        router=args.router,
+        router_tile=args.router_tile,
+    )
+    config_sha256 = hashlib.sha256(json.dumps(cfg_payload, sort_keys=True).encode()).hexdigest()
     return dict(
         mode="unified_resident",
         id=name,
         profile=args.profile,
+        preset=args.preset,
+        solver=args.solver,
+        comparable_group=args.comparable_group,
+        config_sha256=config_sha256,
         config=spec["config"],
         image=spec["image"],
         run_dir=str(output),
@@ -298,6 +346,8 @@ def _summary(args, name, spec, output):
             for k in (
                 "shard_dense",
                 "split_dtype",
+                "local_q_bf16",
+                "peer_qk",
                 "moe_precision",
                 "vae_dtype",
                 "keep_frac",
@@ -460,7 +510,7 @@ class ResidentRun:
         _save_json(self.active_output / "artifact_hygiene.json", self.writes)
 
     def lockstep_reason(self, step: int, steps: int, available: int):
-        if self.args.profile != "v1.3":
+        if self.args.profile not in V13_PLUS:
             return cleanup_reason(step, steps, available)
         t = self.torch
         free = self._memfree_kib(available)
@@ -491,7 +541,7 @@ class ResidentRun:
         trace.begin(name)
         try:
             value = work()
-            if self.args.profile == "v1.3" and name in ("stage_a", "stage_b", "stage_c"):
+            if self.args.profile in V13_PLUS and name in ("stage_a", "stage_b", "stage_c"):
                 self.primary(lambda: self.flush_artifacts(name), "Artifact fdatasync / fadvise failed")
             self.torch.cuda.synchronize()
             self.dist.barrier()
@@ -502,7 +552,7 @@ class ResidentRun:
             raise
         trace.end()
         self._collect()
-        if self.args.profile == "v1.3" and name in ("stage_a", "stage_b", "stage_c"):
+        if self.args.profile in V13_PLUS and name in ("stage_a", "stage_b", "stage_c"):
             self.dist.barrier()
             self._release("post_" + name, "phase", self.d.usage()[0])
             self.dist.barrier()
@@ -559,7 +609,7 @@ class ResidentRun:
             for k in ("TRITON_CACHE_DIR", "CUDA_CACHE_PATH", "TORCH_HOME", "TORCHINDUCTOR_CACHE_DIR")
         }
         self.trace.data["package"] = str(Path(__file__).resolve())
-        self.trace.data["workspace"] = d.prepare(self.torch, d.sm, args.profile in ("v1.3", "v1.2"))
+        self.trace.data["workspace"] = d.prepare(self.torch, d.sm, args.profile in V12_PLUS)
         self._collect()
         pack = d.MODEL / f"ep4_ready/rank{self.rank}"
         self.ec = d.sm.load_config(str(pack / "base/config.json")).evaluation_config
@@ -581,6 +631,8 @@ class ResidentRun:
                 shard_dense=args.shard_dense,
             )
             net.fast_norm = args.profile != "v1.0"
+            net.local_q_bf16 = args.local_q_bf16
+            net.peer_qk = args.peer_qk
             for module in net.modules():
                 if isinstance(module, d.sm.EP):
                     module.legacy = not net.fast_norm
@@ -589,7 +641,7 @@ class ResidentRun:
                     module.moe_precision = args.moe_precision
                     module.total_steps = args.steps
                 if isinstance(module, d.sm.MX):
-                    module.single_out = args.profile in ("v1.3", "v1.2")
+                    module.single_out = args.profile in V12_PLUS
             net.forward = d.sm.p0.transformer_forward.__get__(net)
             return net
 
@@ -653,10 +705,11 @@ class ResidentRun:
             steps=args.steps,
             tail_sage=args.tail_sage,
         )
-        skips = tuple(i for i in args.cache_steps if i + 1 < stop)
+        skips = tuple(i for i in args.cache_steps if i + 1 < stop) if args.solver == "euler" else ()
+        enable_cache = (args.solver == "euler") and (bool(skips) or args.limit < args.steps)
         cfg = d.MagCacheConfig(
-            enabled=bool(skips) or args.limit < args.steps,
-            pressure_test=args.limit < args.steps,
+            enabled=enable_cache,
+            pressure_test=(args.solver == "euler") and (args.limit < args.steps),
             thresh=args.cache_thresh,
             max_skips=len(skips),
             steps=args.steps,
@@ -674,7 +727,7 @@ class ResidentRun:
         )
         seq, video, audio = d.geometry(cond, self.ec, params, self.device)
         plan = d.SparsePlan.from_sequence(seq, policy)
-        if plan.valid > 2**18 and args.profile in ("v1.3", "v1.2"):
+        if plan.valid > 2**18 and args.profile in V12_PLUS:
             raise ValueError(
                 f"{args.profile} attention supports at most 262144 valid tokens including references"
             )
@@ -682,8 +735,8 @@ class ResidentRun:
             self.consensus(int(seq.total), "Padded sequence length differs across ranks")
             validate_int8_moe_tokens(int(seq.total))
         plan.audit_selection = args.audit_selection and plan.cfg.enabled
-        plan.padded_output = args.profile in ("v1.3", "v1.2")
-        plan.fused_rotation = args.profile in ("v1.3", "v1.2")
+        plan.padded_output = args.profile in V12_PLUS
+        plan.fused_rotation = args.profile in V12_PLUS
         layout = dict(
             valid=plan.valid,
             total=seq.total,
@@ -712,9 +765,14 @@ class ResidentRun:
                 raise ValueError("First-frame latent shape mismatch")
         cache = d.MagCacheState(cfg)
         net = self.net
+        net.local_q_bf16 = args.local_q_bf16
+        net.peer_qk = args.peer_qk
         experts = [m for m in net.modules() if isinstance(m, d.sm.EP)]
         if len(experts) != 36:
             raise RuntimeError("Expected 36 EP layers")
+        for m in experts:
+            m.total_steps = args.steps
+            m.moe_precision = args.moe_precision
         profile = d.StepProfile(net, d.parallel, d.sm.mag)
         net._magcache = cache if cfg.enabled else None
         net._sparse_plan = plan
@@ -729,10 +787,10 @@ class ResidentRun:
             available, pages = d.usage()
             reason = self.lockstep_reason(i, args.steps, available)
             if reason:
-                if args.profile == "v1.3":
+                if args.profile in V13_PLUS:
                     self.dist.barrier()
                 self._release(i, reason, available)
-                if args.profile == "v1.3":
+                if args.profile in V13_PLUS:
                     self.dist.barrier()
             plan.step = cache.step = i
             plan.calls.clear()
@@ -822,6 +880,7 @@ class ResidentRun:
                 cache=cache,
                 limit=stop,
                 schedule=args.step_schedule,
+                solver=args.solver,
             )
             t.cuda.synchronize()
             elapsed = time.perf_counter() - start
@@ -843,6 +902,11 @@ class ResidentRun:
         timings = dict(
             denoise_s=elapsed,
             profile=args.profile,
+            preset=args.preset,
+            solver=args.solver,
+            comparable_group=args.comparable_group,
+            local_q_bf16=args.local_q_bf16,
+            peer_qk=args.peer_qk,
             moe_precision=args.moe_precision,
             vae_dtype=args.vae_dtype,
             layout=layout,
@@ -969,7 +1033,16 @@ class ResidentRun:
         self._phase_files = {"stage_a": [], "stage_b": [], "stage_c": []}
         self.trace = self.d.Trace(self.rank, path=out / f"uma-rank{self.rank}.json")
         self.trace.data.update(case=name, policy=vars(self.args), versions=self.d.versions)
-        print("BEGIN_REQUEST", name, flush=True)
+        print(
+            "BEGIN_REQUEST",
+            name,
+            f"profile={self.args.profile}",
+            f"preset={self.args.preset}",
+            f"solver={self.args.solver}",
+            f"steps={self.args.steps}",
+            f"comparable_group={self.args.comparable_group}",
+            flush=True,
+        )
         cond = self._phase("stage_a", lambda: self.encode(request, spec, out))
         lat, timings = self._phase("stage_b", lambda cond=cond: self.denoise(cond, spec, out))
         del cond
@@ -987,6 +1060,10 @@ class ResidentRun:
             name=name,
             rank=self.rank,
             pid=os.getpid(),
+            profile=self.args.profile,
+            preset=self.args.preset,
+            solver=self.args.solver,
+            comparable_group=self.args.comparable_group,
             steps=len(timings["steps"]),
             warm_s=warm,
             full_generation=self.args.limit == self.args.steps,

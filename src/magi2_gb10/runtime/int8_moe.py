@@ -66,12 +66,19 @@ def bs(mode: str, k: int) -> int:
     return 32 if mode == "mx32" else 64 if mode in ("i64", "ls64") else k
 
 
-def qalloc(data, mode: str, native: bool):
+def qalloc_shape(shape, device, mode: str, native: bool):
+    numel = 1
+    for dim in shape:
+        numel *= dim
     typ = t.bfloat16 if (not native or mode == "bf") else t.int8 if MAP[mode] >= 5 else t.float8_e4m3fn
     return (
-        t.empty_like(data, dtype=typ),
-        t.empty((data.numel() // bs(mode, data.size(-1)),), device=data.device, dtype=t.float32),
+        t.empty(shape, device=device, dtype=typ),
+        t.empty((numel // bs(mode, shape[-1]),), device=device, dtype=t.float32),
     )
+
+
+def qalloc(data, mode: str, native: bool):
+    return qalloc_shape(data.shape, data.device, mode, native)
 
 
 def encode(data, mode: str, storage, global_scale=None):
@@ -323,6 +330,8 @@ def fused(m, x, lut, recipe=DEFAULT_RECIPE, native: bool = True, pr=None, asm=No
         )
     validate_int8_moe_tokens(S)
     qx, qg, qh, qd = recipe
+    if native and ((qx == "bf") != (qg == "bf") or (qh == "bf") != (qd == "bf")):
+        raise ValueError(f"Mismatched native INT8/BF16 operands in MoE recipe: {recipe}")
     cap = 65536
     if pr:
         pr.mark(None)
@@ -341,17 +350,18 @@ def fused(m, x, lut, recipe=DEFAULT_RECIPE, native: bool = True, pr=None, asm=No
     bounds = ends[:, 7::8].tolist()
     del ids, flat, count
     y = x.new_empty((S * 8, 512))
-    gu = x.new_empty((8, 4096, 512))
-    down = x.new_empty((8, 512, 2048))
-    hidden = x.new_empty((cap, 2048))
+    # P1-05: allocate BF16 scratch buffers lazily only when a BF16 stage is requested.
+    gu = x.new_empty(8 * 4096 * 512) if qg == "bf" else None
+    down = x.new_empty(8 * 512 * 2048) if qd == "bf" else None
+    hidden = x.new_empty((cap, 2048)) if qh == "bf" else None
 
-    def work(data, mode):
-        return (None, lut) if mode == "bf" else qalloc(data, mode, native)
+    def work(shape, mode):
+        return (None, lut) if mode == "bf" else qalloc_shape(shape, x.device, mode, native)
 
-    xbuf = work(x, qx)
-    wbuf = work(gu, qg)
-    dbuf = work(down, qd)
-    hbuf = work(hidden, qh)
+    xbuf = work(x.shape, qx)
+    wbuf = work((8, 4096, 512), qg)
+    dbuf = work((8, 512, 2048), qd)
+    hbuf = work((cap, 2048), qh)
     if pr:
         pr.mark("sort")
     xb, xs = encode(x, qx, xbuf)
