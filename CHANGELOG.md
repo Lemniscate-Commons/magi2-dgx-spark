@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.4.0 — 2026-12-31
+
+- **Bit-exact systems upgrades (enabled by default in `--profile v1.4`)**:
+  - Added async BF16 Local-Q dense attention (`runtime/local_q.py`), overlapping KV `all_gather` with gate projection and Q RMSNorm/RoPE while keeping `SageAttention` on Ulysses (`0`-bit diff vs `v1.3-rc`, safe on empty tiny-sequence Q shards and `sparse_plan=None`).
+  - Added peer-major QK/gate Ulysses packing (`qk96.py`, `cx7_ring.py`, `p0_kernels.py`) eliminating large send/receive transposes (`0`-bit diff, `-620 MiB` sparse peak allocation).
+  - Added `P1-05` lazy BF16 scratch allocation in `int8_moe.py` (`-304 MiB/call` on default INT8 recipe with dummy `lut` pointer safety and mixed-precision guards).
+  - Updated `step_profile.py` with `kv_issue` / `kv_wait` spans folded cleanly into `comm_ms`.
+- **Orthogonal presets, paired `UniPC2` `draft` tier & CLI guardrails**:
+  - Added `--profile v1.4` with `--preset quality|draft|custom` (`quality` = Euler-16 default, `526` layers; `draft` = paired audio-video `UniPC2` BH2 log-SNR 10-step preview, `400` layers, `runtime/unipc.py`).
+  - Replaced all scattered `v1.0–v1.3` string checks with centralized capability tuples (`V14_PROFILES`, `V13_PLUS`, `V12_PLUS`), preserving `rotation12` pre-warm before `post_load` (`0 B` growth), per-job `EP.total_steps` refresh at `denoise()` entry, Euler-only `MagCache` activation (including `--limit < --steps`), hard rejection of `unipc2 + cache_steps` or silent named-preset step overrides, and `comparable_group` receipt stamping.
+- **Clean-commit 4×GB10 seal verification (`ba53376`, 5 sessions / 15 clips, `0` swap, `0 B` growth)**:
+  - Verified `8/8` cryptographic `0`-bit-diff parity (`latents/video/audio`) across archived `v1.3-rc` and Wave 1–3 baselines, and `gates.py receipt PASS` on flagship 720p 15 s 7-ref Quality.
+  - Measured warm times: **720p 15 s 7-ref** `26m 12.56s` Quality (`-28.46 s` vs `v1.3-rc`) / `19m 56.90s` Draft (`-23.89%`); **720p 15 s T2V** `21m 03.58s` / `16m 04.99s` (Tokyo Rain) and `21m 05.53s` / `16m 01.15s` (Clockwork Forge); **540p 15 s 7-ref** `11m 48.48s` / `9m 06.06s`; **540p 15 s T2V** `8m 20.21s` / `6m 23.90s`; plus equal-NFE `Euler-10` controls.
+  - Documented rejected Wave 2–3 levers (`Grow K=2`, `18% V-aware`, `EP overlap`, `flat prefetch`, `U16`; `U12` kept experimental).
+
+## v1.3.0 — 2026-12-31
+
+- Promoted protected SM121 native INT8 routed MoE (`runtime/int8_moe.py`, `IMMA.16832.S8.S8.SAT` on interior steps `2..steps-2`, W4A16 on `0, 1, steps-1`, unified pre-Stage-B `200,000` padded-token cap), mixed BF16-conv / FP32-norm SP-4 Wan2.2 VAE (`stage_c_sp4_decode.py`, `55.08 dB` same-latent PSNR), and 3-phase lockstep UMA hygiene (`global_low_memfree`, independent `min_free`, optional-safe `fdatasync/fadvise`, `deps.py` single-install `record_checks`).
+- Measured `v1.3-rc` warm times: 720p 15 s 7-ref `26m 41.02s` (`-50.76 s` vs `v1.2.0`), 540p 15 s T2V `8m 34.90s` (`-36.75 s`), 540p 15 s 7-ref `12m 04.23s` (`-38.52 s`), `0` swap, `0 B` resident growth.
+
 ## v1.2.0 · Local release candidate
 
 - Added a single-load `--jobs` queue, optional first-frame input, arbitrary reference lists within upstream limits, explicit width, height and frame count, and custom step schedules. Collectives check rank agreement and idle allocations after each request.

@@ -1,12 +1,40 @@
-# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.3.0）
+# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.4.0）
 
 [English](README.md) · 简体中文
 
 [![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
-在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻、四机 0 新增换出页、0 字节显存泄漏**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p（`720 × 1280`）与 540p（`512 × 896`）15 秒多镜头长片**稳定生成。
+在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻（`69.24 GiB/机`）、四机 0 新增换出页、0 字节显存泄漏、全回执可核验**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p 15 秒七图 `26 分 12.56 秒`（Quality）/ `19 分 56.90 秒`（Draft）** 稳定生成。
 
 > **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
+## 预设选择（`v1.4.0`）
+
+`v1.4.0` 采用正交双开关：引擎栈（`--profile v1.4`，默认）与采样日程预设（`--preset quality|draft`，默认 `quality`）。两档均开启三项**经 8/8 密码学 0 位差实证**的零损系统优化——异步 **BF16 Local-Q**（`runtime/local_q.py`）、**按接收卡排布的 QK/门控通信**（`qk96.py` / `cx7_ring.py`）以及 **P1-05 惰性 INT8 MoE 缓冲分配**（`int8_moe.py`，单次调用省 `304 MiB`），同时坚持原生 `30%` Path 1A 稀疏注意力、受保护 SM121 INT8 MoE（两档均执行 `<= 200,000` 填充 token 硬上限）、混合 BF16 卷积 SP-4 VAE 与三阶段锁步 UMA 卫生。
+
+| 预设 | 命令行 | 求解器 / 步数 / 执行层 | 720p 15s 七图 | 720p 15s 文生 | 540p 15s 文生 | 适用场景与诚实边界披露 |
+|---|---|---|---:|---:|---:|---|
+| **`quality`** *(默认)* | `--profile v1.4 --preset quality` | 配对 Euler · 16 步（`13` 全量 + `3` 跳步，**526** 层） | **26 分 12.56 秒** | **21 分 03.58 秒** | **8 分 20.21 秒** | **正式成片。** 全部 4 组历史对照均与 `v1.3-rc` 保持潜变量/视频/音频 **0 位差**，同时再提速 `14.7–28.5 秒`（较 `v1.2.0` 快 `79.2 秒`）。 |
+| **`draft`** *(可选)* | `--profile v1.4 --preset draft` | 配对 UniPC2 · 10 步（`0` 跳步，**400** 层） | **19 分 56.90 秒**（`-23.9%`） | **16 分 04.99 秒**（`-23.6%`） | **6 分 23.90 秒**（`-23.3%`） | **高速预览与创意试拍。** **在 720p 七图 3/4 镜超出 `0.025` 单镜小脸门槛**（`-0.0456 / -0.0462 / -0.0268`，540p 银镜 `-0.0832`）；`-14 LUFS` 校准后高频略暖偏暗（`>= 4 kHz` `-1.61 ~ -1.69 dB`，`0 ms` 延迟）；**同种子下会产出不同表演/构图细节**，并非 Quality 同拍无损重渲。 |
+
+- **统一计时口径**：全表均为**常驻热生成 `A + B + C`**（三阶段各取四卡最慢值相加），不含单次 `~17.3 秒` 冷加载、进程退出及可选后期处理。
+- **干净提交验收（`ba53376`）**：5 轮会话共 15 条样片全部 `0` 新增换出、`0 B` 驻留增长、`100%` 有限值四卡一致、严格 `526 / 400` 层调度，**8/8 历史基线密码学 0 位差**；旗舰 720p 15 秒七图 Quality 回执通过 `gates.py receipt`。
+- **540p 5 秒公开可复现 SHA 锚点（`seed=121`，`30,986` token）**：固定软件栈上 `quality` 用时 `3 分 01.44 秒`（`latents_sha256: 8249edb0...b3a7d7`，`output_sha256: 21ee684d...0b862`），`draft` 用时 `2 分 16.63 秒`（`latents_sha256: 6833540d...363a0f`，`output_sha256: 1554a9ec...2b8a6`）。
+- **防呆与兼容**：完整保留 `--profile v1.3 / v1.2 / v1.1 / v1.0`。`v1.4` 具名预设下硬拒绝静默覆写 `--steps / --solver / --step-schedule`；专家实验（如 `UniPC2-12` 或同算力 `Euler-10`）须显式传入 `--preset custom`（未标定日程另需 `--allow-uncalibrated`）。`UniPC2` 始终硬拒绝 `--cache-steps`。
+
+## v1.4.0 · 干净提交树全量实测基准（`ba53376`）
+
+下表全部来自 `v1.4.0` 干净代码提交（`ba53376`，5 轮 GPU 会话实跑 `185.63 分钟` / 含后处理 `186.62 分钟`，全程 `0` 新增换出、`0 B` 驻留增长、结束后四机可用内存 `116.2–116.6 GiB`）。七图行使用私有素材（仅公开 token 数与回执哈希）。
+
+| 工作负载（15 秒 · 12.5 fps · `seed=121`） | 有效 / 补齐 Token | `v1.4.0 quality` 热生成（A / B / C 秒） | `v1.4.0 draft` 热生成（A / B / C 秒） | Draft 相对 Quality |
+|---|---:|---:|---:|---:|
+| **720p 七图五造型** *(私有)* | `199,509 / 199,512` | **26 分 12.56 秒**（`29.2 / 1493.7 / 49.7`） | **19 分 56.90 秒**（`30.7 / 1116.5 / 49.7`） | **-23.89%**（`1.314×`） |
+| **720p 纯文生·东京雨夜** *(可公开)* | `173,839 / 173,840` | **21 分 03.58 秒**（`10.3 / 1204.0 / 49.3`） | **16 分 04.99 秒**（`10.3 / 903.1 / 51.6`） | **-23.63%**（`1.309×`） |
+| **720p 纯文生·雨夜钟表工坊** *(可公开·非人物)* | `173,787 / 173,788` | **21 分 05.53 秒**（`10.3 / 1205.5 / 49.8`） | **16 分 01.15 秒**（`10.2 / 901.5 / 49.5`） | **-24.05%**（`1.317×`） |
+| **540p 七图五造型** *(私有)* | `112,725 / 112,728` | **11 分 48.48 秒**（`28.0 / 651.3 / 29.1`） | **9 分 06.06 秒**（`29.6 / 487.3 / 29.2`） | **-22.93%**（`1.297×`） |
+| **540p 纯文生·东京雨夜** *(可公开)* | `87,055 / 87,056` | **8 分 20.21 秒**（`10.4 / 461.3 / 28.5`） | **6 分 23.90 秒**（`10.1 / 345.0 / 28.9`） | **-23.25%**（`1.303×`） |
+
+- **同算力 400 层对照（`dense_steps=[0,1,9]`，0 跳步）**：在 540p 15 秒七图上，`draft`（`UniPC2-10`，`9 分 06.06 秒`）对 `quality` 的 PSNR（`18.93` vs `18.53 dB`）、原 PCM 余弦（`0.9751` vs `0.9552`）与起音 F1（`0.8696` vs `0.8090`）全面胜过 `Euler-10`（`9 分 04.80 秒`），且稳住了纯白镜构图；在 540p 15 秒纯文生东京雨夜上两版画质近似平手（`21.40` vs `21.37 dB`），`Euler-10` 存在局部反超（PCM 余弦 `0.9870`、偏冷偏亮频谱）。`draft` 约 `23–24%` 的提速主要来自实算层数由 `526` 降至 `400`（`-23.95%`）。详情及被否决实验（`Grow K=2`、`18% V-aware`、`EP overlap`、`flat prefetch`）见[实测数据](docs/BENCHMARKS.md)与[误差账本](docs/ERROR_BUDGET.md)。
 
 ## v1.3.0 · 受保护 SM121 INT8 MoE、混合 BF16 卷积 SP-4 VAE 与四机同步 UMA 卫生
 
@@ -157,26 +185,30 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET/IB 通信
 ```
 
-### 4. 启动 v1.3 单进程常驻原生 720p（或 540p）推理
+### 4. 启动 v1.4 单进程常驻原生 720p（或 540p）推理
 
 在 rank 0 准备自备首帧图片（如 `inputs/sample-portrait.png`），四台主机同时运行：
 
 ```bash
-# 预演检查（不初始化 CUDA）：
-bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --image inputs/sample-portrait.png --dry-run
+# 预演检查（校验 profile、preset 与生效调度，不初始化 CUDA）：
+bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png --dry-run
 
-# 四机原生 720p 15 秒实跑（v1.3 默认：受保护 INT8 MoE + 混合 BF16 卷积 SP-4 VAE）：
-bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --image inputs/sample-portrait.png
+# 四机原生 720p 15 秒正式成片（v1.4 默认 quality：Euler-16 + BF16 Local-Q + Peer-QK + P1-05 INT8 MoE + 混合 VAE）：
+bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
+
+# 四机原生 720p 15 秒高速预览（draft：配对 UniPC2-10，七图 19 分 57 秒 / 文生 16 分 05 秒，见上方权衡说明）：
+bash scripts/run_unified.sh --run-id demo720_draft --profile v1.4 --preset draft \
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
 
 # 回退 W4A16 MoE + FP32 VAE（或序列超过 200,000 填充 token 时）：
 bash scripts/run_unified.sh --run-id demo720_v12 --profile v1.2 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png
 
-# 四机 540p 15 秒实跑（纯文本约 8 分 35 秒 / 七图约 12 分 04 秒）：
-bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
+# 四机 540p 15 秒实跑（纯文本 quality 8 分 20 秒 / draft 6 分 24 秒）：
+bash scripts/run_unified.sh --run-id demo540 --profile v1.4 --preset draft --resolution 540p --aspect 9:16 \
+    --seconds 15 --fps 12.5 --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 
 原三进程分阶段参考脚本仍保留在 `scripts/run_benchmark_540p.sh --run-id demo540`。

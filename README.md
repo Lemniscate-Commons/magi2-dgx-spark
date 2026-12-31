@@ -1,12 +1,40 @@
-# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.3.0)
+# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.4.0)
 
 English · [简体中文](README_zh.md)
 
 [![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
-Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load, zero new swap-out pages, and zero memory leak**.
+Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load (`69.24 GiB/rank`), zero new swap-out pages, zero memory leak, and receipt-backed measurements (`26m 12.56s` Quality / `19m 56.90s` Draft at 720p 15 s 7-ref)**.
 
 > **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+## Choose a Preset (`v1.4.0`)
+
+`v1.4.0` separates the engine stack (`--profile v1.4`, default) from the sampling schedule (`--preset quality|draft`, default `quality`). Both presets enable three **bit-identical** systems upgrades—async **BF16 Local-Q** (`runtime/local_q.py`), **peer-major QK/gate Ulysses layout** (`qk96.py` / `cx7_ring.py`), and **P1-05 lazy INT8 MoE scratch allocation** (`int8_moe.py`, `-304 MiB` peak/call)—while retaining `30%` Path 1A sparse attention, protected SM121 INT8 MoE (`<= 200,000` padded tokens on both presets), mixed BF16-conv SP-4 VAE, and lockstep UMA hygiene.
+
+| Preset | CLI | Solver / Steps / Layers | 720p 15s 7-Ref | 720p 15s T2V | 540p 15s T2V | Best For & Honest Trade-Offs |
+|---|---|---|---:|---:|---:|---|
+| **`quality`** *(default)* | `--profile v1.4 --preset quality` | Paired Euler · 16 steps (`13` full + `3` cache skips, **526** layers) | **26m 12.56s** | **21m 03.58s** | **8m 20.21s** | **Final production.** Bit-identical (`0`-bit latent/video/audio diff) to `v1.3-rc` across all 4 tested workloads while running `-14.7 s` to `-28.5 s` faster (`-79.2 s` faster than `v1.2.0`). |
+| **`draft`** *(opt-in)* | `--profile v1.4 --preset draft` | Paired UniPC2 · 10 steps (`0` skips, **400** layers) | **19m 56.90s** (`-23.9%`) | **16m 04.99s** (`-23.6%`) | **6m 23.90s** (`-23.3%`) | **Rapid previews & T2V ideation.** **Outside the `0.025` per-look small-face identity gate on 3/4 looks** (`-0.0456 / -0.0462 / -0.0268`; 540p Chrome `-0.0832`), warmer/darker audio after `-14 LUFS` matching (`-1.61` to `-1.69 dB` at `>= 4 kHz`, `0 ms` lag), and **produces a different take from the same seed** (not a lossless fast-render of Quality). |
+
+- **Timing convention**: Every headline time is **warm `A + B + C`** summing the slowest rank of each stage (excluding one-time `~17.3 s` cold weight load, process exit, and optional post-processing).
+- **Clean-commit verification (`ba53376`)**: All 15 `v1.4.0` seal runs completed with `0` new swap-out pages, `0 B` resident growth across multi-job queues, `100%` finite 4-rank consensus, exact `526 / 400` layer dispatch counts, and **`8/8` cryptographic 0-bit-diff parity** against historical `v1.3-rc` and Wave 1–3 baselines. Clean-commit `gates.py receipt` passed on the flagship 720p 15 s 7-ref Quality run.
+- **Reproducibility check (540p 5 s T2V, `seed=121`, `30,986` valid tokens)**: On the pinned stack, `quality` runs in `3m 01.44s` (`latents_sha256: 8249edb0...b3a7d7`, `output_sha256: 21ee684d...0b862`) and `draft` runs in `2m 16.63s` (`latents_sha256: 6833540d...363a0f`, `output_sha256: 1554a9ec...2b8a6`).
+- **Profile & override guardrails**: Historical `--profile v1.3`, `v1.2`, `v1.1`, and `v1.0` remain intact. Under `--profile v1.4`, named presets (`quality`, `draft`) reject silent `--steps` / `--solver` / `--step-schedule` overrides; pass `--preset custom` (plus `--allow-uncalibrated` for uncalibrated schedules) for expert ablations such as experimental `UniPC2-12` (`--preset custom --solver unipc2 --steps 12`) or equal-NFE `Euler-10`. `UniPC2` always hard-rejects `--cache-steps`.
+
+## v1.4.0 · Measured Clean-Commit Benchmarks (`ba53376`)
+
+All rows below are **measured** on the clean `v1.4.0` code commit (`ba53376`, `185.63 min` across 5 GPU sessions / `186.62 min` including post-processing, `0` new swap-out, `0 B` resident growth, `116.2–116.6 GiB` idle `MemAvailable` post-run). 7-ref rows use private inputs (not bundled; token counts and receipts only).
+
+| Workload (15 s · 12.5 fps · `seed=121`) | Valid / Padded Tokens | `v1.4.0 quality` Warm (A / B / C s) | `v1.4.0 draft` Warm (A / B / C s) | Draft vs Quality |
+|---|---:|---:|---:|---:|
+| **720p 7-ref five-look** *(private)* | `199,509 / 199,512` | **26m 12.56s** (`29.2 / 1493.7 / 49.7`) | **19m 56.90s** (`30.7 / 1116.5 / 49.7`) | **-23.89%** (`1.314×`) |
+| **720p text only · Tokyo Rain** *(public)* | `173,839 / 173,840` | **21m 03.58s** (`10.3 / 1204.0 / 49.3`) | **16m 04.99s** (`10.3 / 903.1 / 51.6`) | **-23.63%** (`1.309×`) |
+| **720p text only · Clockwork Forge** *(public, non-human)* | `173,787 / 173,788` | **21m 05.53s** (`10.3 / 1205.5 / 49.8`) | **16m 01.15s** (`10.2 / 901.5 / 49.5`) | **-24.05%** (`1.317×`) |
+| **540p 7-ref five-look** *(private)* | `112,725 / 112,728` | **11m 48.48s** (`28.0 / 651.3 / 29.1`) | **9m 06.06s** (`29.6 / 487.3 / 29.2`) | **-22.93%** (`1.297×`) |
+| **540p text only · Tokyo Rain** *(public)* | `87,055 / 87,056` | **8m 20.21s** (`10.4 / 461.3 / 28.5`) | **6m 23.90s** (`10.1 / 345.0 / 28.9`) | **-23.25%** (`1.303×`) |
+
+- **Equal-NFE control (`400` layers each, `dense_steps=[0,1,9]`, `0` skips)**: On `540p 15 s 7-ref`, `draft` (`UniPC2-10`, `9m 06.06s`) outperforms `Euler-10` (`9m 04.80s`) against `quality` on PSNR (`18.93` vs `18.53 dB`), raw PCM cosine (`0.9751` vs `0.9552`), and onset F1 (`0.8696` vs `0.8090`), holding Look-4 framing where `Euler-10` drifts. On `540p 15 s` text-only Tokyo Rain, both tie visually (`21.40` vs `21.37 dB`), with `Euler-10` retaining local wins (higher raw PCM cosine `0.9870` and opposite bright/cool spectral tilt). Most of `draft`'s `~23–24%` speedup comes from executing `400` vs `526` transformer layers (`-23.95%`). See [benchmarks](docs/BENCHMARKS.md) and [error budget](docs/ERROR_BUDGET.md) for full details and rejected experiments (`Grow K=2`, `18% V-aware`, `EP overlap`, `flat prefetch`).
 
 ## v1.3.0 · Protected SM121 INT8 MoE, Mixed BF16-Conv SP-4 VAE & Lockstep UMA Hygiene
 
@@ -166,26 +194,30 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks; verify NET/IB
 ```
 
-### 4. Launch v1.3 Single-Process Resident Native 720p (or 540p)
+### 4. Launch v1.4 Single-Process Resident Native 720p (or 540p)
 
 Place your own first-frame image on rank 0 (e.g. `inputs/sample-portrait.png`) and run the same command on all four ranks:
 
 ```bash
-# Dry-run (validates CLI arguments without initializing CUDA):
-bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --image inputs/sample-portrait.png --dry-run
+# Dry-run (validates profile, preset, and resolved schedule without initializing CUDA):
+bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png --dry-run
 
-# Live 4-node Native 720p 15s (v1.3 default: protected INT8 MoE + mixed BF16-conv SP-4 VAE):
-bash scripts/run_unified.sh --run-id demo720 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --image inputs/sample-portrait.png
+# Live 4-node Native 720p 15s Quality (v1.4 default: Euler-16 + BF16 Local-Q + Peer-QK + P1-05 INT8 MoE + mixed VAE):
+bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
+
+# Live 4-node Native 720p 15s Draft preview (~19m 57s 7-ref / ~16m 05s T2V, paired UniPC2-10, see trade-offs above):
+bash scripts/run_unified.sh --run-id demo720_draft --profile v1.4 --preset draft \
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
 
 # Fallback to W4A16 MoE + FP32 VAE (or sequences > 200,000 padded tokens):
 bash scripts/run_unified.sh --run-id demo720_v12 --profile v1.2 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
     --image inputs/sample-portrait.png
 
-# Live 4-node 540p 15s (~8m 35s T2V / ~12m 04s 7-ref):
-bash scripts/run_unified.sh --run-id demo540 --resolution 540p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
+# Live 4-node 540p 15s (~8m 20s Quality / ~6m 24s Draft for T2V):
+bash scripts/run_unified.sh --run-id demo540 --profile v1.4 --preset draft --resolution 540p --aspect 9:16 \
+    --seconds 15 --fps 12.5 --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
 ```
 
 The original three-process phase-separated launcher remains available as a reference control via `bash scripts/run_benchmark_540p.sh --run-id demo540`.

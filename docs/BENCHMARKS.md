@@ -4,6 +4,63 @@ All measurements below were collected on a four-node NVIDIA DGX Spark (GB10, Bla
 
 ---
 
+## v1.4.0 (Clean-Commit Seal Suite · `ba53376`) · BF16 Local-Q, Peer-Major QK Gate, P1-05 MoE & Paired UniPC2 Draft Tier
+
+All measurements below were collected directly on the clean `v1.4.0` code checkout (`ba53376e3fb76353b762fa29bbdf568e254bcc03`, identical tarball SHA-256 across all 4 GB10 nodes, Linux `tests/test_cpu.py` exit `0`, 5 GPU sessions = `11,137.62 s` / `185.63 min`; `186.62 min` including post-processing; `15/15` clips finished with `0` new swap-out pages, `0 B` inter-job & post-queue resident growth, `100%` 4-rank latent consensus, and `116.2–116.6 GiB` idle `MemAvailable` after exit). The flagship 720p 15 s 7-ref Quality run passed `gates.py receipt` (`PASS receipt`) against `ba53376`.
+
+### Complete Clean-Commit Warm Benchmark Matrix (Slowest Rank per Stage `A + B + C`)
+
+| Workload (`seed=121`) | Preset / Solver | Steps / Layers (`BF16 / Sage / PathA`) | Valid / Padded Tokens | A (s) | B (s) | C (s) | **Warm `A+B+C`** | Min Avail / Free (GiB) | Notes |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| **720p 15s 7-ref** *(private)* | `quality` / `euler` | 16 / `526` (`92/108/326`) | `199,509 / 199,512` | 29.23 | 1,493.67 | 49.67 | **1,572.56 s (26m 12.56s)** | `24.98 / 6.95` | 0-bit vs `v1.3-rc` (`-28.46 s` / `-1.78%`); `gates.py receipt PASS` |
+| **720p 15s 7-ref** *(private)* | `draft` / `unipc2` | 10 / `400` (`84/36/280`) | `199,509 / 199,512` | 30.72 | 1,116.46 | 49.72 | **1,196.90 s (19m 56.90s)** | `25.38 / 6.16` | 0-bit vs Wave 1 `U10` (`-13.19 s` / `-1.09%`); `-23.89%` vs Quality |
+| **720p 15s T2V · Tokyo Rain** *(public)* | `quality` / `euler` | 16 / `526` (`92/108/326`) | `173,839 / 173,840` | 10.28 | 1,204.02 | 49.28 | **1,263.58 s (21m 03.58s)** | `26.57 / 7.38` | Lead public portrait showcase |
+| **720p 15s T2V · Tokyo Rain** *(public)* | `draft` / `unipc2` | 10 / `400` (`84/36/280`) | `173,839 / 173,840` | 10.26 | 903.13 | 51.60 | **964.99 s (16m 04.99s)** | `27.16 / 7.94` | `-23.63%` vs Quality; PSNR `23.91 dB`, PCM `0.9855`, F1 `0.9412` |
+| **720p 15s T2V · Clockwork Forge** *(public)* | `quality` / `euler` | 16 / `526` (`92/108/326`) | `173,787 / 173,788` | 10.26 | 1,205.50 | 49.77 | **1,265.53 s (21m 05.53s)** | `27.00 / 8.74` | Public non-human material/audio showcase |
+| **720p 15s T2V · Clockwork Forge** *(public)* | `draft` / `unipc2` | 10 / `400` (`84/36/280`) | `173,787 / 173,788` | 10.16 | 901.50 | 49.49 | **961.15 s (16m 01.15s)** | `27.19 / 7.96` | `-24.05%` vs Quality; PCM `0.9716`, F1 `0.9130`, LUFS14 `>=4k` `-0.79 dB` |
+| **540p 15s 7-ref** *(private)* | `quality` / `euler` | 16 / `526` (`92/108/326`) | `112,725 / 112,728` | 28.04 | 651.35 | 29.10 | **708.48 s (11m 48.48s)** | `30.15 / 10.98` | 0-bit vs `v1.3-rc` (`-15.74 s`) |
+| **540p 15s 7-ref** *(private)* | `draft` / `unipc2` | 10 / `400` (`84/36/280`) | `112,725 / 112,728` | 29.57 | 487.26 | 29.24 | **546.06 s (9m 06.06s)** | `30.91 / 11.69` | 0-bit vs Wave 1 `U10` (`-10.46 s`); `-22.93%` vs Quality |
+| **540p 15s 7-ref** *(equal-NFE control)* | `custom` / `euler` | 10 / `400` (`84/36/280`) | `112,725 / 112,728` | 29.84 | 485.56 | 29.40 | **544.80 s (9m 04.80s)** | `30.79 / 11.55` | Matched-compute `Euler-10` ablation |
+| **540p 15s T2V · Tokyo Rain** *(public)* | `quality` / `euler` | 16 / `526` (`92/108/326`) | `87,055 / 87,056` | 10.41 | 461.29 | 28.52 | **500.21 s (8m 20.21s)** | `31.84 / 13.80` | 0-bit vs `v1.3-rc` (`-14.69 s`) |
+| **540p 15s T2V · Tokyo Rain** *(public)* | `draft` / `unipc2` | 10 / `400` (`84/36/280`) | `87,055 / 87,056` | 10.07 | 344.96 | 28.87 | **383.90 s (6m 23.90s)** | `32.26 / 13.77` | 0-bit vs Wave 3 `k30_base` (`-5.83 s`); `-23.25%` vs Quality |
+| **540p 15s T2V · Tokyo Rain** *(control)* | `custom` / `euler` | 10 / `400` (`84/36/280`) | `87,055 / 87,056` | 11.00 | 343.37 | 28.79 | **383.17 s (6m 23.17s)** | `32.83 / 13.95` | Matched-compute `Euler-10` ablation |
+| **540p 5s T2V · Tokyo Rain** *(SHA anchor)* | `quality` / `euler` | 16 / `526` (`92/108/326`) | `30,986 / 30,988` | 11.48 | 157.55 | 12.41 | **181.44 s (3m 01.44s)** | `33.14 / 14.88` | 0-bit vs `v1.3-rc` (`-2.32 s`) |
+| **540p 5s T2V · Tokyo Rain** *(SHA anchor)* | `draft` / `unipc2` | 10 / `400` (`84/36/280`) | `30,986 / 30,988` | 10.97 | 113.53 | 12.13 | **136.64 s (2m 16.64s)** | `33.21 / 14.47` | 0-bit vs Wave 2 stack (`+0.69 s` single-run noise) |
+| **720p 2s I2AV 1-Ref** *(anchor test)* | `draft` / `unipc2` | 10 / `400` (`84/36/280`) | `51,171 / 51,172` | 22.81 | 194.25 | 15.26 | **232.31 s (3m 52.31s)** | `28.16 / 8.67` | `first_frame_exact=True`, `frame0_replaced=True`, `S % 4 != 0` |
+
+### Traceable 8/8 Cryptographic 0-Bit-Diff Parity Ledger (`v1.4.0` vs Historical Baselines)
+
+Every zero-loss systems upgrade (`BF16 Local-Q`, `01_peer_major_qk_gate`, `P1-05`) reproduced identical `latents_sha256`, `video_sha256`, and `audio_sha256` across all 8 previously archived baselines:
+
+| Clean `v1.4.0` Run | Historical Baseline | `latents_sha256` (Prefix) | `video / audio` 0-Bit Match | Historical → `v1.4.0` Warm |
+|---|---|---| :---: |---:|
+| `w0_q_540p5_tokyo` | `v1.3-rc` (`W1_E16_v13rc`) | `8249edb054f37e10...` | **Exact / Exact** | `183.76 s → 181.44 s` |
+| `w0_d_540p5_tokyo` | Wave 2 stack (`W2_540p_U10_stack`) | `6833540d0db16075...` | **Exact / Exact** | `135.95 s → 136.64 s` |
+| `w1_q_720p15_7ref_five15` | `v1.3-rc` 720p 15s 7-ref | `46ab70963c082099...` | **Exact / Exact** | `1,601.02 s → 1,572.56 s` (`-28.46 s`) |
+| `w2_d_720p15_7ref_five15` | Wave 1 `U10` 720p 15s 7-ref | `0ef9be35f37a9739...` | **Exact / Exact** | `1,210.09 s → 1,196.90 s` (`-13.19 s`) |
+| `w1_q_540p15_7ref_five15` | `v1.3-rc` 540p 15s 7-ref | `35e5c6b1e3f991ed...` | **Exact / Exact** | `724.22 s → 708.48 s` (`-15.74 s`) |
+| `w2_d_540p15_7ref_five15` | Wave 1 `U10` 540p 15s 7-ref | `b70700d726781b6b...` | **Exact / Exact** | `556.52 s → 546.06 s` (`-10.46 s`) |
+| `w1_q_540p15_t2v_tokyo` | `v1.3-rc` 540p 15s T2V | `03a0b71a5a2246ba...` | **Exact / Exact** | `514.90 s → 500.21 s` (`-14.69 s`) |
+| `w2_d_540p15_t2v_tokyo` | Wave 3 `k30_base` 540p 15s T2V | `9d4a6814999f6f45...` | **Exact / Exact** | `389.73 s → 383.90 s` (`-5.83 s`) |
+
+### Cross-Tier (`quality` vs `draft`) & Equal-NFE (`UniPC2-10` vs `Euler-10`) Objective Summary
+
+Target loudness for review renders was `-14 LUFS` (measured `-14.88` to `-15.01 LUFS` on the four 720p T2V renders and `-13.94` to `-14.18 LUFS` on the 7-ref renders). All pairs had `0 ms` global audio lag:
+
+| Pair (`Reference → Candidate`) | Full PSNR (dB) | Raw PCM Cosine | Onset F1 (`ref/cand/match`) | Raw Total / `>=4k` ΔdB | Loudness-Matched `>=4k / >=8k` ΔdB |
+|---|---:|---:| :---: |---:|---:|
+| `720p 15s 7-ref` (`quality → draft`) | 19.834 | 0.97229 | `0.9268` (`39/43/38`) | `+1.534 / -0.040` | `-1.606 / -2.221` |
+| `540p 15s 7-ref` (`quality → draft`) | 18.928 | 0.97509 | `0.8696` (`46/46/40`) | `+1.332 / -0.225` | `-0.883 / -1.712` |
+| `720p 15s T2V Tokyo` (`quality → draft`) | **23.907** | **0.98551** | **`0.9412`** (`8/9/8`) | `+2.569 / +1.761` | `-1.085 / -1.306` |
+| `720p 15s T2V Forge` (`quality → draft`) | 18.155 | 0.97160 | `0.9130` (`22/24/21`) | `+1.842 / +0.250` | `-0.792 / -0.776` |
+| `540p 15s T2V Tokyo` (`quality → draft`) | 21.401 | 0.96127 | `0.6667` (`6/9/5`) | `+2.178 / +2.314` | `-0.179 / +0.078` |
+| `540p 15s 7-ref` (`quality → Euler-10`) | 18.530 | 0.95518 | `0.8090` (`46/43/36`) | `-0.287 / +0.038` | `+0.565 / +0.636` |
+| `540p 15s T2V Tokyo` (`quality → Euler-10`) | 21.371 | **0.98705** | `0.6000` (`6/14/6`) | `-1.211 / -1.017` | `+0.838 / +0.818` |
+
+- **Cross-resolution screening observation (`540p draft` → `720p quality`)**: On Tokyo Rain, `540p draft` (`6m 23.90s`, `30.4%` of `720p quality`'s `21m 03.58s`) faithfully previews mood, lighting, and turn-to-camera arc, making 2-to-1 screening (`33m 51s` vs `42m 07s` for two 720p renders) net compute-positive, but does **not** lock left/right facing or exact crop framing across resolutions.
+
+---
+
 ## v1.3.0 (v1.3-rc sign-off) · Protected SM121 INT8 MoE & Mixed BF16-Conv SP-4 VAE
 
 All measurements below come from the byte-equivalent `v1.3-rc` candidate running on the four-node GB10 cluster (16 steps, 15 s request / 189 native frames @ 12.5 fps, seed `121`, cache skips `[6, 8, 10]`, W4A16 on steps `0, 1, 15`, protected native INT8 on the 10 active interior steps `2, 3, 4, 5, 7, 9, 11, 12, 13, 14` = `360` routed calls/job/rank, `cuobjdump`-verified `IMMA.16832.S8.S8.SAT` in both `gate_up` and `down` CUBINs, mixed BF16-conv / FP32-norm SP-4 VAE with 1 host finite sync).
