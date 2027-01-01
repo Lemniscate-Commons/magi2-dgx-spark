@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reversible replacement of one hard-cut shot at 12.5 fps. All ends are exclusive."""
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -14,6 +15,24 @@ ORIGINALS = ("output.rgb.npy", "output.pcm.npy", "output.aligned.npy", "output.m
 POLICIES = ("keep_master", "crossfade_window")
 FPS = 12.5
 PER_FRAME = 3528
+ASPECTS = ("9:16", "16:9", "4:3", "3:4", "1:1", "21:9")
+
+
+def validate_aspect(aspect, width, height):
+    require(aspect in ASPECTS and min(width, height) > 0, "Unsupported aspect or frame size")
+    w, h = map(int, aspect.split(":"))
+    require((w > h, w < h) == (width > height, width < height), "Master orientation differs from --aspect")
+
+
+def launcher(explicit=None):
+    repo = os.environ.get("MAGI2_REPO")
+    if explicit is not None:
+        path = Path(explicit).expanduser()
+    else:
+        root = Path(repo).expanduser() if repo else Path(__file__).resolve().parents[3]
+        path = root / "scripts" / "run_unified.sh"
+    require(path.is_file(), "Supply --launcher PATH to run_unified.sh or set MAGI2_REPO to a source checkout")
+    return path.resolve()
 
 
 def windows(count, start, end, cuts, tolerance=0):
@@ -100,6 +119,10 @@ def plan(args):
     a, z = w["gen_window"]
     frames = z - a
     h, width = rgb.shape[1:3]
+    validate_aspect(args.aspect, width, h)
+    if args.job_id is not None:
+        require(len(args.seeds) == 1 and re.fullmatch("[a-zA-Z0-9_-]+", args.job_id),
+                "--job-id requires exactly one seed and a path-safe identifier")
     refs = [{"image_path": str(p.resolve(strict=True))} for p in args.ref_image]
     prompt = args.prompt.read_text(encoding="utf-8-sig")
     require(prompt.strip() and (not args.fade_ms or args.audio_policy == "crossfade_window"),
@@ -112,7 +135,7 @@ def plan(args):
         jobs = []
         expected = {}
         for seed in args.seeds:
-            name = f"shot_{a}_{seed}"
+            name = args.job_id or f"shot_{a}_{seed}"
             row = dict(id=name, prompt=prompt, resolution=args.resolution, aspect_ratio=args.aspect,
                        width=width, height=h, frames=frames, seconds=frames/FPS, fps=FPS, seed=seed,
                        image=str(anchor) if anchor else None, reference_groups=refs, enhance_prompt=False)
@@ -137,6 +160,14 @@ def checked_plan(work, pin):
     require(w == windows(w["frames"], *w["requested"], w["cuts"], w["tolerance"]), "Window contract")
     require([row["id"] for row in rows] == list(dict.fromkeys(row["id"] for row in rows))
             and set(plan_data["candidates"]) == {row["id"] for row in rows}, "Candidate mismatch")
+    for row in rows:
+        expected = plan_data["candidates"][row["id"]]
+        try:
+            actual = request_id(row)
+        except (OSError, KeyError, TypeError) as exc:
+            raise ValueError("Missing or invalid planned media") from exc
+        require(expected["seed"] == row["seed"] and expected["request_sha256"] == actual
+                and bool(row.get("image")) == plan_data["anchor"], "Planned media or request changed")
     return plan_data
 
 
@@ -170,8 +201,8 @@ def _inputs(work, pin, child, child_pin):
     import json
 
     info = json.loads((child / "stage_a.json").read_bytes())
-    require(info["reroll_request_sha256"] == plan_data["candidates"][name]["request_sha256"]
-            and info["anchored"] == plan_data["anchor"], "Wrong generation request")
+    require(info.get("reroll_request_sha256") == plan_data["candidates"][name]["request_sha256"]
+            and info.get("anchored") is plan_data["anchor"], "Wrong generation request")
     require(recovery(master)["files"] == plan_data["master_files"], "Master changed")
     rgb, insert = (io.array(root / ORIGINALS[0]) for root in (master, child))
     a, z = plan_data["windows"]["gen_window"]
@@ -188,7 +219,7 @@ def _inputs(work, pin, child, child_pin):
     return plan_data, links, binding, rgb, insert, pcm
 
 
-def _evidence(root, inputs, audio):
+def _evidence(root, inputs, audio, *, legacy=False):
     from magi2_gb10.runtime.delivery import align_pcm, bytes_hash
 
     record, links, binding, rgb, take, expected = inputs
@@ -205,7 +236,10 @@ def _evidence(root, inputs, audio):
     rollback_pin = io.sha(root / "rollback.json")
     require(io.pinned(root / "rollback.json", rollback_pin) == recovery(Path(record["master"])),
             "Rollback not bound to this master")
-    return dict(schema="derived-reroll-1", l0=links, l1=binding,
+    from magi2_gb10.runtime.shot_review import seams
+
+    details = {} if legacy else {"seam": seams(new, a, b)}
+    return dict(schema="derived-reroll-1" if legacy else "derived-reroll-2", l0=links, l1=binding, **details,
                 l2=dict(windows=record["windows"], rgb=bytes_hash(new), child=bytes_hash(new[a:b]),
                         prefix=bytes_hash(new[:a]) if a else None,
                         suffix=bytes_hash(new[b:]) if b < len(new) else None, outside_modified_bytes=0),
@@ -241,15 +275,32 @@ def splice(work, pin, child, child_pin, out):
         del new
         proof = _evidence(root, inputs, audio)
         issued = io.write_json(root / "receipt.json", proof)
-    return dict(receipt_sha256=issued, rollback_sha256=rollback_pin)
+    return dict(receipt_sha256=issued, rollback_sha256=rollback_pin, seam=proof["seam"])
 
 
 def verify(root, pin):
     proof = io.pinned(root / "receipt.json", pin)
     links = proof["l0"]
     inputs = _inputs(Path(links["plan"]), links["plan_pin"], Path(links["child"]), links["child_pin"])
-    require(proof == _evidence(root, inputs, proof["l5"]["audio"]), "Derived receipt mismatch")
+    legacy = proof.get("schema") == "derived-reroll-1"
+    require(proof == _evidence(root, inputs, proof["l5"]["audio"], legacy=legacy), "Derived receipt mismatch")
     return proof
+
+
+def review(master, pin, candidates, out):
+    from magi2_gb10.runtime.shot_review import compare
+
+    require(2 <= len(candidates) <= 4, "Review needs two to four candidates")
+    require(len({p for _, p in candidates}) == len(candidates), "Duplicate candidate")
+    base = io.source(master, pin)
+    pairs = []
+    for directory, token in candidates:
+        candidate = Path(directory)
+        result = verify(candidate, token)
+        require(result["l0"]["master"] == pin and result["l1"]["master"] == base["l0"],
+                "Candidate belongs to a different master")
+        pairs.append((candidate, token, result))
+    return compare(master, pin, pairs, out)
 
 
 def main(argv=None):
@@ -263,17 +314,23 @@ def main(argv=None):
     make.add_argument("--prompt", type=Path, required=True)
     make.add_argument("--ref-image", type=Path, action="append", default=[])
     make.add_argument("--resolution", choices=("540p", "720p"), required=True)
-    make.add_argument("--aspect", default="9:16")
+    make.add_argument("--aspect", choices=ASPECTS, default="9:16")
+    make.add_argument("--job-id")
     make.add_argument("--start", type=int, required=True)
     make.add_argument("--end", type=int, required=True, help="Exclusive end")
     make.add_argument("--cuts", type=lambda s: list(map(int, s.split(","))), required=True)
     make.add_argument("--snap", type=int, default=0, help="Tolerance in frames, rejects multiple matches")
     make.add_argument("--seeds", type=seeds, default="121,2027,3031")
     make.add_argument("--no-frame0-anchor", action="store_true")
-    make.add_argument("--audio-policy", choices=POLICIES, default=POLICIES[0])
+    make.add_argument("--audio-policy", choices=POLICIES, required=True)
     make.add_argument("--fade-ms", type=int, choices=range(10, 41))
     batch = sub.add_parser("batch")
     batch.add_argument("--run-id", required=True)
+    batch.add_argument("--launcher", type=Path)
+    view = sub.add_parser("review")
+    view.add_argument("--master", type=Path, required=True)
+    view.add_argument("--master-pin", required=True)
+    view.add_argument("--candidate", action="append", nargs=2, metavar=("DIRECTORY", "PIN"), required=True)
     batch.add_argument("--weight-manifest", type=Path, required=True)
     batch.add_argument("--weight-sha256", required=True)
     batch.add_argument("--preset", choices=("draft", "quality"), default="draft")
@@ -289,7 +346,7 @@ def main(argv=None):
     undo = sub.add_parser("rollback")
     undo.add_argument("--manifest", type=Path, required=True)
     undo.add_argument("--rollback-pin", required=True)
-    for cmd in (make, edit, undo):
+    for cmd in (make, edit, undo, view):
         cmd.add_argument("--out", type=Path, required=True)
     args = p.parse_args(argv)
     if args.action == "plan":
@@ -297,13 +354,16 @@ def main(argv=None):
     elif args.action == "batch":
         checked_plan(args.plan, args.plan_pin)
         flags = batch_args(args.plan.resolve(), args.run_id, args.preset, args.weight_manifest, args.weight_sha256)
-        script = Path(__file__).resolve().parents[3] / "scripts" / "run_unified.sh"
+        script = launcher(args.launcher)
         subprocess.run(["bash", str(script), *flags], check=True)
         return
     elif args.action == "splice":
         result = splice(args.plan, args.plan_pin, args.child, args.child_pin, args.out)
     elif args.action == "verify":
-        result = verify(args.root, args.receipt_pin)["l2"]
+        proof = verify(args.root, args.receipt_pin)
+        result = dict(proof["l2"], seam=proof.get("seam"))
+    elif args.action == "review":
+        result = review(args.master, args.master_pin, args.candidate, args.out)
     else:
         result = rollback(args.manifest, args.rollback_pin, args.out)
     print(json.dumps(result))

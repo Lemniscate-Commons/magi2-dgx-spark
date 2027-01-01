@@ -101,6 +101,44 @@ class Negative(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AAC timing"):
                 issue(self.root, COMMIT, PIN, "bad-aac.json")
 
+    def test_26_uncached_splice(self):
+        from magi2_gb10.runtime import midclip_reroll as cut, edit_media as io
+
+        plan = Path(self.enterContext(tempfile.TemporaryDirectory())) / "plan"
+        plan.mkdir()
+        row = dict(prompt="sample", reference_groups=[], image=None, width=16, height=16, frames=41,
+                   seed=121, resolution="540p", aspect_ratio="1:1", seconds=3.28, fps=12.5, id="fixture")
+        jobs = io.write_json(plan / "jobs.json", [row])
+        cfg = dict(schema="reroll-plan-1", master=str(self.src), master_pin=self.pin, fps=12.5,
+                   windows=cut.windows(41, 1, 38, [1, 38]), audio_policy="keep_master", fade_ms=0,
+                   anchor=False, jobs_sha256=jobs, master_files=cut.recovery(self.src)["files"],
+                   candidates={"fixture": dict(request_sha256=cut.request_id(row), seed=121)})
+        stamp = io.write_json(plan / "plan.json", cfg)
+        dest = plan.parent / "edited"
+        with self.assertRaisesRegex(ValueError, "generation request"):
+            cut.splice(plan, stamp, self.root, self.pin, dest)
+        self.assertFalse(dest.exists())
+        write(self.root/"stage_a.json", dict(prompt_sha256=PIN, anchored=False, conditioning_cache="off",
+                                             reroll_request_sha256=cut.request_id(row)))
+        (self.root/"receipt.json").unlink()
+        child_pin = issue(self.root, COMMIT, PIN)
+        keys = cut.splice(plan, stamp, self.root, child_pin, dest)
+        facts = cut.verify(dest, keys["receipt_sha256"])
+        self.assertIn("seam", facts)
+        self.assertEqual(facts["l2"]["outside_modified_bytes"], 0)
+        facts["seam"]["entry"]["rgb_mad"] += 1
+        write(dest/"receipt.json", facts)
+        with self.assertRaisesRegex(ValueError, "Derived receipt"):
+            cut.verify(dest, io.sha(dest/"receipt.json"))
+
+    def test_27_lab_d65(self):
+        from magi2_gb10.runtime.shot_review import differences
+        x = np.zeros((4, 3, 3), dtype=np.uint8)
+        self.assertEqual(differences(x, x)["delta_e76_mean"], 0)
+        y = differences(x, x + 255)
+        self.assertEqual(y["rgb_mad"], 255)
+        self.assertAlmostEqual(y["delta_e76_mean"], 100, places=3)
+
     def test_01_missing(self):
         (self.root / "result-rank2.json").unlink()
         self.reject()

@@ -787,38 +787,47 @@ class ResidentRun:
         from copy import copy
         from magi2_gb10.runtime import cond_cache as cc
         args, d = self.args, self.d
-        if not args.cond_cache_dir or not self.manifest or not cc.supported(spec):
-            return self._encode(req, req, spec, out, "bypass" if args.cond_cache_dir else "off")
-        from magi2_gb10.runtime.streaming_qwen_tp4 import TARGET_LAST_LAYER
+        enabled = bool(args.cond_cache_dir and self.manifest and cc.supported(spec))
+        if enabled:
+            from magi2_gb10.runtime.streaming_qwen_tp4 import TARGET_LAST_LAYER
 
-        local = self.local(lambda: cc.environment_id(d, self.rank), "Encoder fingerprint failed")
-        environments = [None] * 4
-        self.dist.all_gather_object(environments, local)
+            local = self.local(lambda: cc.environment_id(d, self.rank), "Encoder fingerprint failed")
+            environments = [None] * 4
+            self.dist.all_gather_object(environments, local)
         with ExitStack() as snapshots:
-            def lookup():
-                store = cc.Store(args.cond_cache_dir, entries=args.cond_cache_entries,
-                                 max_bytes=args.cond_cache_mib * 2**20)
+            def prepare():
+                if not cc.supported(spec) or not (spec["image"] or spec["reference_groups"]):
+                    return req, spec
                 fixed = snapshots.enter_context(cc.snapshot(spec))
-                key = cc.key(fixed, geometry=self._resolved_geometry(spec), layer=TARGET_LAST_LAYER,
-                             manifest=self.manifest, environment=cc.digest(environments))
                 frozen = copy(req)
                 frozen.image = fixed["image"]
                 frozen.reference_groups = d.pipe.parse_groups(json.dumps(fixed["reference_groups"]))
+                return frozen, fixed
+
+            frozen = self.primary(prepare, "Cannot snapshot input images")
+            source, fixed = frozen if self.rank == 0 else (None, spec)
+            if not enabled:
+                return self._encode(req, source, fixed, out, "bypass" if args.cond_cache_dir else "off")
+
+            def lookup():
+                store = cc.Store(args.cond_cache_dir, entries=args.cond_cache_entries,
+                                 max_bytes=args.cond_cache_mib * 2**20)
+                key = cc.key(fixed, geometry=self._resolved_geometry(fixed), layer=TARGET_LAST_LAYER,
+                             manifest=self.manifest, environment=cc.digest(environments))
                 blob = store.get(key)
                 cached = cc.deserialize(self.torch, blob, req) if blob is not None else None
-                from magi2_gb10.runtime.midclip_reroll import request_id
-
-                return frozen, key, store, cached, request_id(fixed)
+                return key, store, cached
 
             row = self.primary(lookup, "Condition cache read or validation failed")
-            hit = [row is not None and row[3] is not None]
+            hit = [row is not None and row[2] is not None]
             self.dist.broadcast_object_list(hit, src=0)
             self.trace.data["conditioning_cache"] = "hit" if hit[0] else "miss"
-            return self._encode(req, row[0] if row else None, spec, out,
-                                self.trace.data["conditioning_cache"], row)
+            return self._encode(req, source, fixed, out, self.trace.data["conditioning_cache"], row)
 
     def _encode(self, req, source, spec, out, status, row=None):
-        from magi2_gb10.runtime.cond_cache import serialize
+        from magi2_gb10.runtime.cond_cache import serialize, supported
+        from magi2_gb10.runtime.midclip_reroll import request_id
+        from dataclasses import is_dataclass
 
         d = self.d
         if status == "hit":
@@ -842,7 +851,7 @@ class ResidentRun:
             size = {"size": (spec["width"], spec["height"])} if spec["width"] else {}
             self.anchor_rgb = None
             frozen = copy(source)
-            pkg = row[3] if row else None
+            pkg = row[2] if row else None
             if source.image:
                 wh = size.get("size") or d.pipe.SIZES[spec["resolution"]][spec["aspect_ratio"]]
 
@@ -858,10 +867,8 @@ class ResidentRun:
                     stats["rgb_anchor_sha256"] = hashlib.sha256(self.anchor_rgb.tobytes()).hexdigest()
             elif pkg is None:
                 pkg = d.encode_media_encoder_only(d.pipe, source, text, self.device, root=d.MODEL, **size)
-            if row:
-                pkg["request"] = asdict(req)
-            elif source.image:
-                pkg["request"]["image"] = req.image
+            if source is not req or row:
+                pkg["request"] = asdict(req) if is_dataclass(req) else vars(req).copy()
             if (pkg["first_frame"] is None) != (req.image is None):
                 raise RuntimeError("Unexpected first-frame conditioning")
             stats.update(
@@ -871,11 +878,12 @@ class ResidentRun:
                 references=len(req.reference_groups),
                 anchored=req.image is not None,
             )
+            if supported(spec):
+                stats["reroll_request_sha256"] = request_id(spec)
             if row:
-                stats["cache_key"] = row[1]
-                stats["reroll_request_sha256"] = row[4]
+                stats["cache_key"] = row[0]
                 if status == "miss":
-                    stats["cache_write"] = row[2].put(row[1], serialize(self.torch, pkg))
+                    stats["cache_write"] = row[1].put(row[0], serialize(self.torch, pkg))
             from magi2_gb10.runtime.provenance import media_identity
 
             self._encoded_media = media_identity(spec)

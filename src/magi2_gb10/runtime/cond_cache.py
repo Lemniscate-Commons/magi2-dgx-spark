@@ -75,7 +75,8 @@ def key(spec, *, geometry, layer, manifest, environment):
 def environment_id(deps, rank):
     """Bind processors and encoder source as well as the separate tensor manifest."""
     import inspect
-    from magi2_gb10.runtime import streaming_qwen_tp4, stage_c_sp4_decode
+    from magi2_gb10.runtime import streaming_qwen_tp4, stage_a_encode_tp4, stage_c_sp4_decode
+    from inference.model.vae2_2 import WanVAE_
 
     folder = deps.MODEL / f"ep4_ready/rank{rank}/text_encoder_tp4"
     assets = sorted((p.name, _hash(p)) for p in folder.iterdir()
@@ -86,7 +87,8 @@ def environment_id(deps, rank):
             versions[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             versions[name] = None
-    libraries = (streaming_qwen_tp4, stage_c_sp4_decode, deps.pipe, deps.pipe.JointTextEncoder,
+    libraries = (streaming_qwen_tp4, stage_a_encode_tp4, WanVAE_, stage_c_sp4_decode,
+                 deps.pipe, deps.pipe.JointTextEncoder,
                  deps.pipe.Magi2Pipeline, deps.pipe.resizecrop, deps.pipe.load_image)
     torch = deps.torch
     return digest(dict(assets=assets, python=sys.version, versions=versions, torch=str(torch.__version__),
