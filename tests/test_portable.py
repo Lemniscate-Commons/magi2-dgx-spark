@@ -851,7 +851,7 @@ class PortableChecks(unittest.TestCase):
                 "MODEL": root,
                 "versions": {},
                 "usage": lambda: (32 * 2**20, 10),
-                "snap": lambda: dict(pswpout=10, allocated=1024, reserved=2048),
+                "snap": lambda: dict(pswpout=10, allocated=1024, reserved=2048, pinned_bytes=0, process_VmRSS=100),
                 "prepare": lambda *_args: observed.setdefault("prepare_flags", []).append(_args[-1]) or {},
                 "sm": FakeSM,
                 "cx7_ring": SimpleNamespace(install=lambda _p: None),
@@ -1301,13 +1301,13 @@ class PortableChecks(unittest.TestCase):
         self.assertEqual([i for i in range(16) if cleanup_reason(i, 16, 6 * 2**20)], [2, 4, 15])
         self.assertEqual(cleanup_reason(7, 16, 6 * 2**20 - 1), "low_uma")
         self.assertEqual(
-            lockstep_cleanup_reason(3, 16, 12 << 20, 7 << 20, 3 << 30), "global_low_memfree"
+            lockstep_cleanup_reason(3, 16, 12 << 20, [(7 << 20, 3 << 30)]), "global_low_memfree"
         )
-        self.assertIsNone(lockstep_cleanup_reason(3, 16, 12 << 20, 8 << 20, 3 << 30))
-        self.assertIsNone(lockstep_cleanup_reason(3, 16, 12 << 20, 7 << 20, 2 << 30))
-        self.assertEqual(lockstep_cleanup_reason(3, 16, 5 << 20, 10 << 20, 1 << 30), "low_uma")
+        self.assertIsNone(lockstep_cleanup_reason(3, 16, 12 << 20, [(8 << 20, 3 << 30)]))
+        self.assertIsNone(lockstep_cleanup_reason(3, 16, 12 << 20, [(7 << 20, 2 << 30)]))
+        self.assertEqual(lockstep_cleanup_reason(3, 16, 5 << 20, [(10 << 20, 1 << 30)]), "low_uma")
         self.assertEqual(
-            [k for k in range(16) if lockstep_cleanup_reason(k, 16, 10 << 20, 10 << 20, 0)],
+            [k for k in range(16) if lockstep_cleanup_reason(k, 16, 10 << 20, [(10 << 20, 0)])],
             [2, 4, 15],
         )
         cfg = SparseConfig(

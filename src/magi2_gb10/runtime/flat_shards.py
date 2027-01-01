@@ -33,7 +33,7 @@ def align(n, m):
 
 
 class FlatShards:
-    def __init__(self, targets, rank, device):
+    def __init__(self, targets, rank, device, manifest_sha256=None):
         if dist.get_world_size() != 4 or dist.get_rank() != rank:
             raise RuntimeError("4 NCCL ranks required")
         self.rank = rank
@@ -75,7 +75,7 @@ class FlatShards:
         canonical = json.dumps(self.index, separators=(",", ":")).encode()
         self.signature = hashlib.sha256(canonical).hexdigest()
         checks = [None] * 4
-        dist.all_gather_object(checks, self.signature)
+        dist.all_gather_object(checks, (self.signature, manifest_sha256))
         if len(set(checks)) != 1:
             raise RuntimeError("Shard plans disagree across ranks")
         self.shards = torch.zeros(cursor, device=device, dtype=torch.uint8)

@@ -1,6 +1,7 @@
 """Strict safetensors streaming. Two event-fenced pinned slots, no weight mmap."""
 
 import json
+from magi2_gb10.runtime.provenance import check_open
 from magi2_gb10.runtime.startup import policy
 import os
 import struct
@@ -84,15 +85,18 @@ def advise_magi(root):
         "text_encoder/*.safetensors",
         "vae/*.pth",
         "turbo_vae/*.safetensors",
-        "ep4_ready/rank*/text_encoder_tp4/model.safetensors",
-        "quant_46/layer_02/*.safetensors",
+        "ep4_ready/rank*/**/*.safetensors",
+        "quant_46/layer_*/*.safetensors",
+        "ear_vae/**/*",
     ):
         for path in root.glob(pat):
+            if not path.is_file():
+                continue
             with path.open("rb") as f:
                 os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def stream(model, files, targets, device, skip, rank=None, dense=False, book=None):
+def stream(model, files, targets, device, skip, rank=None, dense=False, book=None, inventory=None):
     direct_bytes = buffered_bytes = 0
     entries = list(plan(files, targets, skip, rank, dense))
     if book is not None:
@@ -153,6 +157,9 @@ def stream(model, files, targets, device, skip, rank=None, dense=False, book=Non
             with open(path, "rb", buffering=0) as f:
                 dfd = os.open(path, os.O_RDONLY | os.O_DIRECT) if direct else None
                 try:
+                    check_open(path, f.fileno(), inventory)
+                    if dfd is not None:
+                        check_open(path, dfd, inventory)
                     end = os.fstat(f.fileno()).st_size
                     for _, key, t, lo, hi in group:
                         for offset in range(lo, hi, CHUNK):
@@ -169,6 +176,7 @@ def stream(model, files, targets, device, skip, rank=None, dense=False, book=Non
                                 n,
                                 use_direct,
                             )
+                    check_open(path, f.fileno(), inventory)
                     os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                 finally:
                     if dfd is not None:

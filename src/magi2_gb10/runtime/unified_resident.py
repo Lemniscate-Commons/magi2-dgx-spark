@@ -33,6 +33,7 @@ from magi2_gb10.runtime.job_spec import (
     V13_PLUS,
     _validate_args,
     cleanup_reason,
+    frame_count,
     lockstep_cleanup_reason,
     queue,
     resolve_schedule,
@@ -99,7 +100,7 @@ def _save_json(path: Path, obj: object) -> None:
 def _compute_tail_dup(fps: float, native_frames: int, seconds: float, trim_tail_dup: bool, pipe_mod) -> int:
     if trim_tail_dup:
         return 0
-    target = round(seconds * fps)
+    target = frame_count(seconds, fps)
     if native_frames >= target:
         return 0
     if hasattr(pipe_mod, "tail_frames"):
@@ -108,6 +109,7 @@ def _compute_tail_dup(fps: float, native_frames: int, seconds: float, trim_tail_
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """The exact-steps list excludes dense Sage attention only, subject to tail-sage."""
     ap = argparse.ArgumentParser(
         allow_abbrev=False, description="Single-process resident MAGI-2 inference on 4xGB10"
     )
@@ -188,7 +190,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Requested fraction, raised when mandatory coverage needs more blocks",
     )
     keep.add_argument("--no-sparse", action="store_true", help="Force dense BF16 on every attention layer")
-    ap.add_argument("--exact-steps", type=int, nargs="+", default=None)
+    ap.add_argument("--weight-manifest")
+    ap.add_argument("--weight-sha256")
+    ap.add_argument("--exact-steps", type=int, nargs="+", default=None,
+                    help="Exclude dense Sage only. Does not disable sparse attention, tail-sage or MagCache.")
     ap.add_argument(
         "--probe-start",
         type=int,
@@ -331,7 +336,22 @@ def _summary(args, name, spec, output):
         router_tile=args.router_tile,
     )
     config_sha256 = hashlib.sha256(json.dumps(cfg_payload, sort_keys=True).encode()).hexdigest()
+    def digest(fields):
+        return hashlib.sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+    delivery = {k: getattr(args, k) for k in ("loudnorm", "replace_frame0", "save_artifacts",
+                                              "trim_tail_dup", "vae_dtype")}
+    execution = {k: v for k, v in vars(args).items() if k not in
+                 ("run_dir", "config", "jobs", "image", "dry_run", "weight_manifest")}
+    execution["launch_policy"] = policy()._asdict()
+    generation = {k: v for k, v in spec.items() if k != "config"}
+    generation.update({k: v for k, v in cfg_payload.items() if k != "vae_dtype"})
+    for key in ("cache_thresh", "protect_id_refs", "protect_all_refs", "weight_sha256"):
+        generation[key] = getattr(args, key)
     return dict(
+        generation_sha256=digest(generation),
+        execution_policy_sha256=digest(execution),
+        delivery_sha256=digest(dict(delivery, fps=spec["fps"], frames=spec["frames"], seconds=spec["seconds"])),
         mode="unified_resident",
         id=name,
         profile=args.profile,
@@ -394,6 +414,15 @@ def _digest(torch, tensor):
     return tensor.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
 
 
+def host_growth(snap, initial):
+    pinned = snap["pinned_bytes"] - initial[0]
+    rss = (snap["process_VmRSS"] - initial[1]) * 1024
+    # Include lazy CPU libraries, tokenizer and allocator arenas in the cold-to-warm allowance.
+    if pinned > 0 or rss > 5 * 2**30:
+        raise ValueError(f"Host memory grew beyond budget: pinned={pinned}, RSS={rss}")
+    return dict(pinned_growth_bytes=pinned, rss_growth_bytes=rss)
+
+
 class ResidentRun:
     """One process group and model. Per-request tensors stay in nested call frames."""
 
@@ -447,7 +476,7 @@ class ResidentRun:
         return self.local(lambda: fn() if self.rank == 0 else None, label)
 
     def check_queue(self, jobs):
-        opts = {k: v for k, v in vars(self.args).items() if k not in ("jobs", "config", "run_dir", "image")}
+        opts = {k: v for k, v in vars(self.args).items() if k not in ("jobs", "config", "run_dir", "image", "weight_manifest")}
         # Paths may be local to rank zero. Other ranks only need the same
         # work order, sampling inputs, and media *layout*.
         shape = []
@@ -541,11 +570,13 @@ class ResidentRun:
         t = self.torch
         free = self._memfree_kib(available)
         slack = int(t.cuda.memory_reserved() - t.cuda.memory_allocated())
-        data = t.tensor([free, available, -slack], device=self.device, dtype=t.int64)
-        self.dist.all_reduce(data, op=self.dist.ReduceOp.MIN)
-        minfree, minavail, neg = data.tolist()
-        del data
-        reason = lockstep_cleanup_reason(step, steps, minavail, minfree, -neg)
+        ranks = [None] * 4
+        self.dist.all_gather_object(ranks, (free, slack, available))
+        minfree = min(x[0] for x in ranks)
+        minavail = min(x[2] for x in ranks)
+        peak_slack = max(x[1] for x in ranks)
+        memory = [(f, s) for f, s, _ in ranks]
+        reason = lockstep_cleanup_reason(step, steps, minavail, memory)
         self.guard.append(
             dict(
                 step=step,
@@ -554,8 +585,8 @@ class ResidentRun:
                 local_slack_bytes=slack,
                 min_free_kib=minfree,
                 min_available_kib=minavail,
-                max_slack_bytes=-neg,
-                trigger=bool(minfree < 8 * 2**20 and -neg > 2 * 2**30),
+                max_slack_bytes=peak_slack,
+                trigger=reason == "global_low_memfree",
                 reason=reason,
             )
         )
@@ -604,6 +635,9 @@ class ResidentRun:
 
     def checkpoint(self, label):
         snap = self.d.snap()
+        if not self.checkpoints:
+            self.host_baseline = (snap["pinned_bytes"], snap["process_VmRSS"])
+        host = self.local(lambda: host_growth(snap, self.host_baseline), "Host memory budget exceeded")
         current = self.fingerprint()
         growth = snap["allocated"] - self.anchor
         ok = self.weights == current and self.load_count == 1
@@ -617,6 +651,7 @@ class ResidentRun:
             pointer_sha256=hashlib.sha256(repr(current).encode()).hexdigest(),
             allocated_post_load=self.anchor,
             resident_growth_bytes=growth,
+            **host,
             **snap,
         )
         self.checkpoints.append(record)
@@ -640,6 +675,13 @@ class ResidentRun:
         self.trace.data["package"] = str(Path(__file__).resolve())
         self.trace.data["workspace"] = d.prepare(self.torch, d.sm, args.profile in V12_PLUS)
         self._collect()
+        from magi2_gb10.runtime.provenance import load_inventory
+        self.manifest, self.inventory = self.local(
+            lambda: load_inventory(d.MODEL, self.rank, args.weight_manifest, args.weight_sha256),
+            "Weight manifest verification failed",
+        )
+        self.consensus(self.manifest, "Weight manifests disagree")
+        self.trace.data["weight_manifest_sha256"] = self.manifest
         pack = d.MODEL / f"ep4_ready/rank{self.rank}"
         self.ec = d.sm.load_config(str(pack / "base/config.json")).evaluation_config
 
@@ -658,6 +700,7 @@ class ResidentRun:
                 fused=True,
                 indirect=True,
                 shard_dense=args.shard_dense,
+                inventory=self.inventory, manifest_sha256=self.manifest,
             )
             net.fast_norm = args.profile != "v1.0"
             net.local_q_bf16 = args.local_q_bf16
@@ -690,15 +733,31 @@ class ResidentRun:
             req.reference_groups if req else [],
             self.rank,
             self.device,
-            root=d.MODEL,
+            root=d.MODEL, inventory=self.inventory,
         )
         text_sha = hashlib.sha256(_digest(self.torch, text)).hexdigest()
         self.consensus(text_sha, "Text mismatch across ranks")
 
         def media():
+            from magi2_gb10.runtime.provenance import freeze_frame
+            from copy import copy
             ts = time.perf_counter()
             size = {"size": (spec["width"], spec["height"])} if spec["width"] else {}
-            pkg = d.encode_media_encoder_only(d.pipe, req, text, self.device, root=d.MODEL, **size)
+            self.anchor_rgb = None
+            frozen = copy(req)
+            if req.image:
+                wh = size.get("size") or d.pipe.SIZES[spec["resolution"]][spec["aspect_ratio"]]
+                def crop(path):
+                    img = d.pipe.resizecrop(d.pipe.load_image(path), wh[1], wh[0])
+                    return d.np.asarray(img.resize(wh, d.Image.Resampling.LANCZOS))
+                with freeze_frame(req.image, crop) as (path, self.anchor_rgb, digest):
+                    frozen.image = path
+                    pkg = d.encode_media_encoder_only(d.pipe, frozen, text, self.device, root=d.MODEL, **size)
+                    pkg["request"]["image"] = req.image
+                    stats["source_sha256"] = digest
+                    stats["rgb_anchor_sha256"] = hashlib.sha256(self.anchor_rgb.tobytes()).hexdigest()
+            else:
+                pkg = d.encode_media_encoder_only(d.pipe, req, text, self.device, root=d.MODEL, **size)
             if (pkg["first_frame"] is None) != (req.image is None):
                 raise RuntimeError("Unexpected first-frame conditioning")
             stats.update(
@@ -996,10 +1055,7 @@ class ResidentRun:
                 raise ValueError("Decoded frame geometry differs from request")
             stats["frame0_replaced"] = False
             if args.replace_frame0 and spec["image"]:
-                image = d.pipe.load_image(spec["image"])
-                anchor = np.asarray(
-                    d.pipe.resizecrop(image, height, width).resize(size, d.Image.Resampling.LANCZOS)
-                )
+                anchor = self.anchor_rgb
                 if anchor.shape != rgb[0].shape:
                     raise ValueError("Anchor geometry mismatch")
                 stats["vae_frame0_mae"] = float(
@@ -1020,6 +1076,7 @@ class ResidentRun:
             )
             raw = d.pipe.Magi2Pipeline._decode_audio(decoder, lat["audio"])
             del decoder
+            d.stream_load.advise_magi(d.MODEL)
             if raw.ndim != 2 or raw.shape[1] != 2 or not np.isfinite(raw).all():
                 raise ValueError("Invalid stereo audio")
             count = round(len(rgb) * 44100 / spec["fps"])
@@ -1072,6 +1129,12 @@ class ResidentRun:
             f"comparable_group={self.args.comparable_group}",
             flush=True,
         )
+        if self.inventory is not None:
+            from magi2_gb10.runtime.provenance import identity
+            def unchanged():
+                if any(identity(p.stat()) != old for p, old in self.inventory.items()):
+                    raise ValueError("Weight files changed after verification")
+            self.local(unchanged, "Weight identity changed")
         cond = self._phase("stage_a", lambda: self.encode(request, spec, out))
         lat, timings = self._phase("stage_b", lambda cond=cond: self.denoise(cond, spec, out))
         del cond
@@ -1085,7 +1148,12 @@ class ResidentRun:
         self.trace.data.update(cleanups=self.events, final=final, load_count=self.load_count)
         self.local(self.trace.flush, "Trace write failed")
         warm = sum(z["wall_s"] for z in self.trace.data["jobs"])
+        identity = _summary(self.args, name, spec, out)
         summary = dict(
+            weight_manifest_sha256=self.manifest,
+            pinned_bytes=final["pinned_bytes"], pinned_growth_bytes=final["pinned_growth_bytes"],
+            rss_growth_bytes=final["rss_growth_bytes"],
+            **{k: v for k, v in identity.items() if k.endswith("_sha256")},
             name=name,
             rank=self.rank,
             pid=os.getpid(),

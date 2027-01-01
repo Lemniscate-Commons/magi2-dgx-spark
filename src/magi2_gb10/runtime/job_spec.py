@@ -88,6 +88,8 @@ def _spec(args, src, path):
         raise ValueError("Use a positive duration and 12.5 or 25 fps")
     if f is not None and args.seconds is None and "seconds" not in src:
         seconds = f / fps
+    elif f is not None and abs(f - seconds * fps) > 1e-6:
+        raise ValueError("Conflicting frames and seconds at the requested fps")
     seed = _number(option("seed", 121), "seed", True)
     image = option("image")
     if args.no_image:
@@ -289,7 +291,23 @@ def resolve_schedule(args):
     return args
 
 
+def frame_count(seconds, fps):
+    target = seconds * fps
+    return round(target) if abs(target - round(target)) <= 1e-6 else math.ceil(target)
+
+
+def geometry_lower_bound(spec):
+    # Smallest preset pixel count in each tier. Text and references can only add tokens.
+    pixels = (spec["width"] * spec["height"] if spec["width"] else
+              {"540p": 512 * 896, "720p": 720 * 1280}[spec["resolution"]])
+    n = spec["frames"] or frame_count(spec["seconds"], spec["fps"])
+    tail = int(not spec["frames"] and spec["fps"] == 25)
+    return (1 + max(0, (n - tail + 2) // 4)) * (pixels // 256)
+
+
 def _validate_args(args, spec):
+    if geometry_lower_bound(spec) > (MAX_INT8_MOE_TOKENS if args.moe_precision == "int8" else 262144):
+        raise ValueError("Video geometry alone exceeds the CPU token budget")
     if not (0 < args.keep_frac <= 1 and 0 <= args.cache_thresh < 1):
         raise ValueError("Invalid attention fraction or cache threshold")
     n = args.steps
@@ -332,14 +350,12 @@ def cleanup_reason(step, count, available_kib):
     return None
 
 
-def lockstep_cleanup_reason(step, count, min_available_kib, min_free_kib, max_slack_bytes):
-    """Cluster-synchronized allocator trim policy for v1.3 UMA hygiene."""
-    base = cleanup_reason(step, count, min_available_kib)
-    if base:
-        return base
-    if min_free_kib is not None and min_free_kib < 8 * 2**20 and max_slack_bytes > 2 * 2**30:
-        return "global_low_memfree"
-    return None
+def lockstep_cleanup_reason(step, count, min_available_kib, rank_memory):
+    """A low-free rank must itself have reusable slack."""
+    return cleanup_reason(step, count, min_available_kib) or (
+        "global_low_memfree" if any(free < 8 * 2**20 and slack > 2 * 2**30
+                                   for free, slack in rank_memory) else None
+    )
 
 
 def validate_recipe(recipe):

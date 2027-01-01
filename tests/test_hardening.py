@@ -60,3 +60,67 @@ class RuntimeTests(unittest.TestCase):
         scripts = ROOT / "scripts"
         self.assertNotIn("$PWD/nccl", (scripts / "run_node.sh").read_text())
         self.assertIn('"unified"', (scripts / "measure_run.py").read_text())
+
+class BindingTests(unittest.TestCase):
+    def test_same_layout_wrong_bytes(self):
+        from magi2_gb10.runtime.provenance import verify_files
+        from hashlib import sha256
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rank0.safetensors"
+            p.write_bytes(b"ABCD")
+            files = {p.name: sha256(b"ABCD").hexdigest()}
+            verify_files(Path(tmp), files, {p.name})
+            p.write_bytes(b"ABCE")
+            with self.assertRaises(ValueError):
+                verify_files(Path(tmp), files, {p.name})
+            with self.assertRaises(ValueError):
+                verify_files(Path(tmp), {}, {p.name})
+
+    def test_frozen_frame(self):
+        from magi2_gb10.runtime.provenance import freeze_frame
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "anchor.png"
+            path.write_bytes(b"original RGB")
+            with freeze_frame(path, lambda p: Path(p).read_bytes()) as (copy, anchor, digest):
+                path.write_bytes(b"other RGB")
+                self.assertEqual(Path(copy).read_bytes(), anchor)
+            self.assertEqual(anchor, b"original RGB")
+            self.assertEqual(len(digest), 64)
+
+    def test_uma_truth_table(self):
+        from magi2_gb10.runtime.job_spec import lockstep_cleanup_reason as check
+        import itertools
+        for bits in itertools.product((False, True), repeat=8):
+            ranks = [(int(8-low) << 20, int(2+high) << 30) for low, high in zip(bits[:4], bits[4:])]
+            self.assertEqual(bool(check(3, 16, 9 << 20, ranks)), any(a and b for a, b in zip(bits, bits[4:])))
+            self.assertEqual(check(3, 16, 1, ranks), "low_uma")
+            self.assertEqual(check(2, 16, 1, ranks), "phase")
+
+    def test_duration_and_identity(self):
+        from magi2_gb10.runtime.job_spec import _spec, _validate_args
+        a = resident.parse_args(["--config", "req.json", "--run-dir", "runs"])
+        def spec(**kw):
+            return _spec(a, dict(prompt="test", fps=25, seconds=2, **kw), Path("req.json"))
+        with self.assertRaises(ValueError):
+            spec(frames=375)
+        with self.assertRaises(ValueError):
+            _validate_args(a, spec(width=4096, height=4096))
+        data = resident._summary(a, None, spec(), Path("."))
+        a.loudnorm = not a.loudnorm
+        after = resident._summary(a, None, spec(), Path("."))
+        self.assertEqual(data["generation_sha256"], after["generation_sha256"])
+        for k in ("delivery_sha256", "execution_policy_sha256"):
+            self.assertNotEqual(data[k], after[k])
+        self.assertEqual(resident._compute_tail_dup(25, 49, 1.97, False, None), 1)
+
+    def test_memory_and_cache(self):
+        self.assertNotIn("quant_46/layer_02", (RT / "stream_load.py").read_text())
+        with self.assertRaises(ValueError):
+            resident.host_growth({"pinned_bytes": 1, "process_VmRSS": 100}, (0, 100))
+
+    def test_exact_steps_are_dense_sage_exclusions(self):
+        from magi2_gb10.runtime.mask_layout import SparseConfig
+        cfg = SparseConfig(enabled=True, backend="sage", sparse_backend="a", dense_steps=(3,), exact_steps=(3,))
+        self.assertEqual(cfg.route(3, 12, False), "dense_bf16")
+        self.assertEqual(cfg.route(3, 12, True), "sparse_a")
+        self.assertEqual(SparseConfig(enabled=True, backend="sage", dense_steps=(3,), exact_steps=()).route(3, 12, False), "dense_sage")

@@ -61,10 +61,12 @@ def _read_exact(fd: int, buf: memoryview, offset: int) -> None:
 class _SafetensorsPreadReader:
     """Zero-mmap safetensors pread reader with immediate page-cache eviction."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, inventory=None) -> None:
         self.path = path
         self.fd = os.open(str(path), os.O_RDONLY)
         try:
+            from magi2_gb10.runtime.provenance import check_open
+            check_open(path, self.fd, inventory)
             head = bytearray(8)
             _read_exact(self.fd, memoryview(head), 0)
             self.hdr_len = struct.unpack("<Q", head)[0]
@@ -187,6 +189,7 @@ def encode_text_streaming_tp4(
     device: torch.device,
     root: Path = ROOT,
     target_last_layer: int = TARGET_LAST_LAYER,
+    inventory=None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Encode prompt + multimodal references with 2-layer double-buffered BF16 Qwen3.5-27B TP-4.
 
@@ -231,7 +234,7 @@ def encode_text_streaming_tp4(
     model = build_tp4_meta(cfg, rank, device=device)
     if not 0 <= target_last_layer < cfg.text_config.num_hidden_layers:
         raise ValueError("Invalid target layer")
-    with closing(_SafetensorsPreadReader(st_path)) as reader:
+    with closing(_SafetensorsPreadReader(st_path, inventory)) as reader:
         # Partition safetensors keys into phase 1 (embed + visual) and per-layer lists
         embed_visual_keys: list[str] = []
         layer_keys: list[list[str]] = [[] for _ in range(cfg.text_config.num_hidden_layers)]
@@ -467,6 +470,9 @@ def encode_media_encoder_only(
             root / "ear_vae", root / "base/audio_latent_stats.safetensors", device
         )
 
+    if audios:
+        from magi2_gb10.runtime.stream_load import advise_magi
+        advise_magi(root)
     cond = runner._encode_conditions(request, *(size or pipe.SIZES[request.resolution][request.aspect_ratio]))
     cond["request"] = asdict(request)
     if vae_holder is not None:

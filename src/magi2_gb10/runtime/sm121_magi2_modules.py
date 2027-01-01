@@ -408,6 +408,8 @@ def load(
     fused=False,
     indirect=False,
     shard_dense=False,
+    inventory=None,
+    manifest_sha256=None,
 ):
     model = build(
         rank,
@@ -432,7 +434,7 @@ def load(
 
         if not (local_router and not dense_mxfp8 and split == "bf16" and backend == "w4a16" and fused):
             raise ValueError("Sharding requires the original BF16 boundaries/split, W4A16 and local router")
-        book = FlatShards(targets, rank, device)
+        book = FlatShards(targets, rank, device, manifest_sha256)
     files = [root / f"base/model-{i:05d}-of-00041.safetensors" for i in [1, 2, 3, 40, 41]]
     for i in range(2, 38):
         p = root / f"quant_46/layer_{i:02d}"
@@ -455,6 +457,7 @@ def load(
         rank=rank if local_router else None,
         dense=dense_mxfp8,
         book=book,
+        inventory=inventory,
     )
     if book is not None:
         book.bind(model)
