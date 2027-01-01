@@ -38,3 +38,13 @@ python -B -S -m magi2_gb10.runtime.unified_resident --config configs/public/zh_t
 
 双段拼接交付保留 375 帧，原生时间线恰好 30 秒。377 帧单遍草稿会多出 0.16 秒。
 剪辑前请用实速检查硬切点和声音衔接。
+
+The preview check requires four ordered, successful Draft rank results with
+finite full generation and zero swap-out, at least 1,330,056 stereo sample
+pairs in raw PCM and exactly that count in the aligned prefix. The final
+frame must last one frame period. Keep all four results and the native MP4.
+
+For an independent Chinese scene try [Lantern Alley](../configs/public/zh_lantern_alley_540p5.json).
+`magi2-lint --jobs queue.json` also reads `{"id":"scene","config":"scene.json"}`
+entries relative to the queue. Each time span needs action text on the same line.
+The default duration is five seconds.

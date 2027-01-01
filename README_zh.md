@@ -7,6 +7,9 @@
 [严格 30 秒交付与中文提示词工作流](docs/EXACT_DELIVERY.md)、
 [构图预览、人工取消和量化恢复](docs/DIRECTOR.md)。
 
+单条任务和队列均可走[公开回执流程](docs/ARCHITECTURE.md#public-receipts)。启动器记录四秩退出状态，`magi2-collect` 收集原始字节，`--issue` 签发并复验。
+重抽前须显式选择 `--audio-policy`。第二条中文示例[冬巷纸灯](configs/public/zh_lantern_alley_540p5.json)使用独立画面和环境音设计。
+
 [![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
 下列速度和驻留记录均来自 v1.4.0 实测。在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻（`69.24 GiB/机`）、四机 0 新增换出页、0 字节显存泄漏、全回执可核验**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p 15 秒七图 `26 分 12.56 秒`（Quality）/ `19 分 56.90 秒`（Draft）** 稳定生成。
@@ -158,7 +161,7 @@ source scripts/env.sh
 bash scripts/setup_upstream.sh --instructions
 ```
 
-运行前请另行对照官方 Hugging Face 摘要校验第 41 号分片（不在 40 分片摘要子集内）与 `ear_vae_44k.pyt`（上游 `ear_vae.py` 以 `weights_only=False` 加载）。此外完整 TP-4 分发会调用 `qwen_pack.py`，需安装含 `transformers` 的 `[runtime]` 依赖组（仅 `[quant]` 不足）。
+源清单已固定 69 个文件的大小与 SHA-256，覆盖第 41 号分片、文本编码器原件与编解码权重。分发前请在可信来源上做深度审计。上游 EAR 使用 `weights_only=False` 反序列化，TP-4 分发还需安装含 Transformers 的 `runtime` 依赖组和 `quant` 依赖组。
 
 | 变量 | 用途 |
 |---|---|

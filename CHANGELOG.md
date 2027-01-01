@@ -2,6 +2,15 @@
 
 ## v1.5.0.dev0 (unreleased)
 
+* Added a public four-rank launcher, binary-safe receipt collection, runtime
+  inventories and validation of cross-rank schedules and final stream cadence.
+* Pinned source shards and codecs, checked encoder assets, hardened split
+  recovery and retained self-test failures under optimized Python.
+* Added explicit reroll audio policy, preflight checks, seam MAD and CIE76,
+  side-by-side review and a second independent Chinese example.
+* Preserved preview aspect ratio and propagated cleanup failures. Manual
+  cancellation now checks before each new encode.
+
 * Added an opt-in, bounded Stage-A cache, pinned hard-cut rerolls, independent rollback,
   a strict 30-second two-clip join and a Chinese prompt preflight.
 * Added optional composition thumbnails and a manual, rank-symmetric queue stop.

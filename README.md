@@ -7,6 +7,12 @@ See [conditioning reuse](docs/STAGE_A_CACHE.md), [reversible shots](docs/HARD_CU
 [30-second delivery and Chinese prompts](docs/EXACT_DELIVERY.md) and
 [preview, cancellation and pack recovery](docs/DIRECTOR.md).
 
+Use [public receipt collection](docs/ARCHITECTURE.md#public-receipts) for single
+requests and queues. The launcher records per-rank exits. `magi2-collect`
+assembles the evidence and `--issue` verifies it. Choose `--audio-policy`
+explicitly before editing. The [Lantern Alley](configs/public/zh_lantern_alley_540p5.json)
+example provides a second Chinese prompt with its own sound design.
+
 [![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
 The performance and residency figures in this introduction come from v1.4.0. Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load (`69.24 GiB/rank`), zero new swap-out pages, zero memory leak, and receipt-backed measurements (`26m 12.56s` Quality / `19m 56.90s` Draft at 720p 15 s 7-ref)**.
@@ -160,7 +166,7 @@ source scripts/env.sh
 bash scripts/setup_upstream.sh --instructions
 ```
 
-Verify shard 41 (`base/model-00041-of-00041.safetensors`, outside the 40-shard manifest subset) and `ear_vae/pretrained_weight/ear_vae_44k.pyt` (loaded by upstream `ear_vae.py` with `weights_only=False`) against trusted Hugging Face digests before running. Note that full TP-4 staging invokes `qwen_pack.py`, which requires `transformers` (included in the `[runtime]` extra, not `[quant]` alone).
+The bundled source manifest pins 69 files including shard 41, raw text encoder files and codec weights. Run a deep audit on trusted sources before staging. EAR uses upstream deserialization with `weights_only=False`. TP-4 staging needs the `runtime` extra for Transformers as well as `quant`.
 
 | Variable | Purpose |
 |---|---|

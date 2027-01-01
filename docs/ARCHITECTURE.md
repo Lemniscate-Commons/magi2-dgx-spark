@@ -1,12 +1,68 @@
 # MAGI-2 four-node architecture
 
-## v1.4.1 · Current runtime
+## v1.5.0.dev0 · development on the v1.4.1 baseline
 
 Freeze the launch policy before loading. The four workers compare the queues and the weight manifest digest. Supply a separate JSON manifest with schema 1 and a `ranks` object keyed by strings 0 through 3. Each entry maps every relative path listed by `provenance.expected_files` to its lowercase SHA-256. Pin the JSON bytes independently. The default location is `ep4_ready/weights-v1.json`. A local layer manifest alone leaves the whole-model digest unset and cannot qualify a seal.
 
 Stage A crops from the same snapshot used for encoding. Stage C retains raw and aligned PCM with `--save-artifacts`, applies stereo compression and a latency-compensated limiter on long calibrated clips, then reads AAC back before publication. Each worker votes on recoverable writes and decoder assembly. The cold-to-idle host budget allows 5 GiB for libraries, tokenizer and arenas. Pinned allocations cannot grow. A rank must itself have low free memory and reusable slack to request a collective trim.
 
-`config_sha256` retains the legacy schedule fingerprint. Generation, execution policy and delivery use separate digests. Run `magi2_gb10.runtime.issuer` on gathered artifacts, retain its hash separately and pass it to the read-only `magi2_gb10.runtime.receipt` CLI. Both require the commit and manifest pins. The launcher supplies `launch.json` with run_id, commit, four exit_codes and weight_manifest_sha256. Verification requires PyAV and the runtime dependencies.
+## Public receipts
+
+The unified runtime requires **119 files on rank zero and 117 on each
+other rank**. Stage the model before hashing. A previous 120/118/118/118
+inventory is accepted only with the one additional
+`dense_0_1_38_39_mxfp8.safetensors` per rank and its verified digest.
+Each staged tree needs Wan. EAR and audio statistics are rank-zero assets.
+Per-layer audits and the optional preview decoder stay outside the runtime
+inventory. The separate source manifest pins 69 files including all 41 DiT
+shards, the base index and config, codecs and raw encoder inputs.
+
+Run the first command locally on each rank with its own `MAGI2_RANK`.
+Bring the four parts to a trusted machine and run the second command there.
+Check the inventory against trusted staging evidence. Distribute the identical
+file and its independently retained SHA-256 to all ranks.
+
+```sh
+magi2-collect inventory --root "$MAGI2_MODEL_DIR" --rank "$MAGI2_RANK" --out "part$MAGI2_RANK.json"
+magi2-collect merge-inventory --parts part0.json part1.json part2.json part3.json --out weights.json
+```
+
+Use a clean checkout or a `git archive` export of a commit. Each node needs
+a fresh rank-local output path. Launch on all four nodes with the same
+`--run-id`, `--weight-manifest`, `--weight-sha256`, `--save-artifacts` and
+`--loudnorm`. The launcher records its own rank, source commit, manifest
+pin, child exit status and result and step digests in `launch-rankN.json`.
+`config_sha256` retains the schedule fingerprint. Generation, execution and
+delivery digests are separate. Media identity uses ordered roles and content,
+so absolute paths can differ across ranks.
+
+Keep rank zero's full session as `R0`. Bring each other session's
+`launch-rankN.json`, `result-rankN.json` and `steps-rankN.json` to a separate
+directory `R1`, `R2` or `R3`. Preserve bytes, subdirectories and filenames.
+For `--jobs` the launch records are at the session root and the result and
+step files are in the job subdirectory. Add `--job "$JOB"` to collect each
+completed job. Omit that flag for `--config`.
+
+```sh
+magi2-collect collect --ranks "$R0" "$R1" "$R2" "$R3" \
+  --commit "$COMMIT" --weight-sha256 "$WEIGHT_PIN" --issue
+```
+
+Collection checks all four records and publishes `launch.json` in the rank-zero
+job directory. The core collector uses only the Python standard library.
+`--issue` requires runtime and test extras including PyAV. It issues a write-once
+receipt and rechecks L0–L5. To split those operations, omit `--issue` and run
+`magi2-issue "$JOB_DIR" --commit "$COMMIT" --weight-sha256 "$WEIGHT_PIN"` once.
+Store the printed receipt hash separately and verify on the issuing media stack.
+
+```sh
+python -B -m magi2_gb10.runtime.receipt "$JOB_DIR" --commit "$COMMIT" \
+  --weight-sha256 "$WEIGHT_PIN" --receipt-sha256 "$RECEIPT_PIN"
+```
+
+Keep original files in binary form. Adding a final newline changes a digest.
+An operator must still trust the source tree, the launcher and the inventory
+at collection time. The hashes detect later changes.
 
 ### Historical implementations
 

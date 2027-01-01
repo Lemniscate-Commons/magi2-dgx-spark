@@ -11,11 +11,16 @@ Reads verify the content envelope before a CPU-only weights-only load. An invali
 entry fails the entire distributed job before TP encoding. Quarantine a damaged
 cache directory and use a new one. Do not share it across trust boundaries.
 
-The key covers the verbatim prompt, ordered image bytes, first frame, requested
-preset, resolved width, height and frame count, fps, duration, encoder depth,
-weight inventory, local processor assets and four encoder environments. Sampling
-seeds and output paths are intentionally excluded. The current request always
-replaces the previous metadata. There are no stored RNG or solver states.
+The key covers the exact UTF-8 prompt, ordered image contents and roles, the
+first frame, resolved dimensions and frame count, fps, duration, encoder depth,
+weight inventory, processor assets and all four encoder environments. It binds
+both the TP encoding code and the upstream Wan VAE implementation. Quality and
+Draft intentionally share entries when those inputs match. Each job supplies
+its current request and seed. Cache data excludes sampling state and output paths.
+
+For supported image and text requests, `stage_a.json` also records
+`reroll_request_sha256` even with caching off. This separate fingerprint
+lets a reroll verify the request that generated a take.
 
 Writers use an OS lock and atomic publication. The limits `--cond-cache-entries 4`
 and `--cond-cache-mib 256` apply to completed entries at insertion. Oversized

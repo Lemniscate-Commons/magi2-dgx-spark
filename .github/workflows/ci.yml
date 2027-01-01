@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'v*-dev']
   pull_request:
-    branches: [main]
+    branches: [main, 'v*-dev']
 
 jobs:
   portable-checks:
@@ -43,7 +43,7 @@ jobs:
       - name: Run portable unit, static-scope and mocked orchestration tests
         env:
           PYTHONPATH: src
-        run: python ${{ matrix.optimize }} -m unittest discover -v -s tests -p 'test_*[egy].py'
+        run: python -B -S ${{ matrix.optimize }} -m unittest discover -v -s tests -p 'test_*[egy].py'
 
       - name: Wheel entry points without runtime dependencies
         run: |
@@ -55,6 +55,11 @@ jobs:
           magi2-quant --help
           magi2-stage --help
           magi2-unified --help
+          magi2-join --help
+          magi2-lint --help
+          magi2-reroll --help
+          magi2-collect --help
+          magi2-issue --help
 
       - name: Tracked-file generic hygiene scan
         run: |

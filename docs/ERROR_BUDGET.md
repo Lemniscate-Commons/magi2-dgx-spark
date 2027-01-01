@@ -119,3 +119,16 @@ When testing any new kernel or schedule change, test **same-trajectory levers be
 ### Audio / End-of-Clip Prompt Drift
 - **Observation**: At 15 s 720p, MAGI-2's joint audio head can occasionally synthesize rhythmic vocal-like phrasing even when instrumental audio or late-clip silence is requested, and final frames can fade near black.
 - **Mitigation**: Validate both native RGB and float PCM streams directly (`--raw` in Stage C or inspect pre-mux outputs) rather than assuming prompt-specified silence or instrumental-only behavior.
+
+## Development workflow checks
+
+For new `1.5-bt709` receipts, require four agreeing rank schedules and
+identities, complete final video duration, 1,024-sample AAC cadence with
+the defined priming and terminal padding rules, and decoded RGB and PCM
+checks. Retain the legacy verification path for `1.4.1` evidence.
+
+A reroll preserves bytes outside the declared RGB writeback and, with
+`--audio-policy keep_master`, the entire raw PCM. Lossy H.264/AAC can
+change decoded values. Inspect seam MAD and ΔE against the pinned master,
+then review motion and sound. A preview is for composition only. A failed
+cleanup invalidates the run even after a cancellation vote.

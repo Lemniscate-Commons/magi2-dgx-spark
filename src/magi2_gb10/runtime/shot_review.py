@@ -78,8 +78,8 @@ def compare(master, master_pin, candidates, out):
     n, h, w, channels = tracks[0].shape
     require(all(t.shape == tracks[0].shape for t in tracks), "Frame geometry differs")
     labels = ["Master", *[f"{i+1}. Seed {r['l1']['request']['seed']}" for i, (_, _, r) in enumerate(candidates)]]
-    items = [dict(label=label, receipt_sha256=token, seam=seams(rgb, *window))
-             for label, token, rgb in zip(labels, [master_pin, *[v[1] for v in candidates]], tracks)]
+    items = [dict(label=label, receipt_sha256=source_pin, seam=seams(rgb, *window))
+             for label, source_pin, rgb in zip(labels, [master_pin, *[v[1] for v in candidates]], tracks)]
     pcm = io.array(master/"output.aligned.npy")
     with io.publish(out, *directories) as root:
         indices = sheet(root/"contact.png", tracks, labels, *window)
@@ -96,5 +96,5 @@ def compare(master, master_pin, candidates, out):
         info = dict(schema="shot-review-1", order=items, writeback_window=window, contact_frames=indices,
                     audio_source="master", colors="sRGB / D65 / CIE76", l5=measured,
                     sheet_sha256=io.sha(root/"contact.png"))
-        token = io.write_json(root/"review.json", info)
-    return dict(review_sha256=token, order=items)
+        review_digest = io.write_json(root/"review.json", info)
+    return dict(review_sha256=review_digest, order=items)

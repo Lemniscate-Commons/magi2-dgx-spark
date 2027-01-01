@@ -304,4 +304,8 @@ On GB10 (`273 GB/s` UMA), dynamic activation quantization and padding overhead m
 
 - **Local CI vs Live Cluster**: Portable unit tests (`tests/test_portable.py`) verify module AST imports, safetensors headers, shard staging, `FlatShards` / SP-4 geometry math, and `--dry-run` CLI contracts on CPU-only hosts without PyTorch or CUDA. All GPU/distributed numbers above were collected directly on the 4× GB10 cluster.
 - **No End-to-End Lossless Claim**: Bit-exactness applies specifically to `FlatShards`, streaming Qwen, and `≤ 1 ULP` SP-4 decoding; see [docs/ERROR_BUDGET.md](ERROR_BUDGET.md) for the exact tiering of every component.
-- **No 1080p or 15 s @ 25 fps Result**: Sequences above `200,000` padded tokens are rejected pre-Stage-B under the default `v1.3` protected INT8 MoE preset (fallback to `--profile v1.2` / `--moe-precision w4a16` supports up to `262,144` valid tokens, though sequences above `200k` tokens have not yet been validated end-to-end).
+- **No 1080p or 15 s @ 25 fps Result**: Sequences above `200,000` padded tokens are rejected pre-Stage-B under the default `v1.4` Quality and optional Draft protected INT8 MoE presets (fallback to `--profile v1.2` / `--moe-precision w4a16` supports up to `262,144` valid tokens, though sequences above `200k` tokens have not yet been validated end-to-end).
+
+The published warm measurements above belong to their stated release trees.
+Treat `1.5.0.dev0` as development work. Report cache hits, preview overhead
+and cancelled jobs separately when comparing warm runs.
