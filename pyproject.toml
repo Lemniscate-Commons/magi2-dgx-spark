@@ -33,6 +33,8 @@ test = ["av>=16"]
 [project.scripts]
 magi2-quant = "magi2_gb10.quant.watcher:main"
 magi2-stage = "magi2_gb10.quant.stage:main"
+magi2-join = "magi2_gb10.runtime.exact_delivery:main"
+magi2-lint = "magi2_gb10.runtime.prompt_craft_linter:main"
 magi2-reroll = "magi2_gb10.runtime.midclip_reroll:main"
 magi2-unified = "magi2_gb10.runtime.unified_resident:main"
 

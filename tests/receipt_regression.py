@@ -180,6 +180,24 @@ class Negative(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect_video(self.root / "short.mp4", rgb, 12.5, len(short_pcm))
 
+    def test_20_short_term_meter_and_aac_ticks(self):
+        from magi2_gb10.runtime.exact_delivery import _short_term, audio_packets
+
+        pcm = np.load(self.root / "output.aligned.npy")
+        self.assertTrue(-30 < _short_term(pcm[:3 * 44100]) < -5)
+        self.assertEqual(audio_packets(self.root / "output.mp4", len(pcm))["stride"], 1024)
+
+    def test_19_saturated_bt709(self):
+        from magi2_gb10.runtime.receipt import inspect_video
+
+        rgb = np.full((41, 48, 64, 3), [199, 40, 120], dtype=np.uint8)
+        pcm = np.load(self.root / "output.aligned.npy")
+        path = self.root / "saturated.mp4"
+        mux_verified(imageio_ffmpeg.get_ffmpeg_exe(), rgb, pcm, 12.5, path, True)
+        result = inspect_video(path, rgb, 12.5, len(pcm))
+        self.assertLess(result["max_luma_diff"], 4.0)
+        self.assertGreater(result["mean_psnr_db"], 34.0)
+
     def test_18_exact_1024_aac_packets(self):
         import av
         pts = []

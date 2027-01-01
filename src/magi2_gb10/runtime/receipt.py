@@ -75,7 +75,7 @@ def compare_frame(source, decoded):
     return psnr, mae, luma_diff
 
 
-def inspect_video(path, rgb, fps, samples):
+def inspect_video(path, rgb, fps, samples, *, legacy=False):
     import av
     require(rgb.ndim == 4 and rgb.dtype == np.uint8 and rgb.shape[3] == 3 and len(rgb) > 0,
             "Invalid reference RGB")
@@ -98,7 +98,14 @@ def inspect_video(path, rgb, fps, samples):
                 require(idx < shape[0], "Frame count or PTS mismatch")
                 require((frame.height, frame.width) == tuple(shape[1:3]), "Encoded frame geometry")
                 times.append(float(frame.pts * frame.time_base))
-                arr = frame.to_ndarray(format="rgb24")
+                if legacy:
+                    arr = frame.to_ndarray(format="rgb24")
+                else:
+                    require(frame.colorspace == 1, "Expected BT.709 source matrix")
+                    # Force the matrix transition. PyAV 16 otherwise leaves
+                    # libswscale at 601 on some builds despite the 709 tag.
+                    arr = frame.reformat(format="rgb24", src_colorspace="ITU709",
+                                         dst_colorspace=0).to_ndarray()
                 psnr, mae, luma_diff = compare_frame(rgb[idx], arr)
                 psnrs.append(psnr)
                 maes.append(mae)
@@ -141,7 +148,7 @@ def ranks(root, launch, pin):
     return rows
 
 
-def evidence(root, commit, pin):
+def evidence(root, commit, pin, *, legacy=False):
     import imageio_ffmpeg
     import torch
     root = Path(root).resolve(strict=True)
@@ -178,7 +185,7 @@ def evidence(root, commit, pin):
             "PCM sample alignment")
     media = checked(root, "output.mp4")
     require(sha(media) == c["output_sha256"], "MP4 changed")
-    integrity = inspect_video(media, rgb, fps, samples)
+    integrity = inspect_video(media, rgb, fps, samples, legacy=legacy)
     decoded, levels = inspect_audio(imageio_ffmpeg.get_ffmpeg_exe(), media, samples)
     require(levels == audio["readback"] and bytes_hash(decoded) == audio["decoded_sha256"] and
             abs(correlation(aligned, decoded) - audio["cor"]) <= 1e-6, "AAC readback mismatch")
@@ -192,7 +199,7 @@ def evidence(root, commit, pin):
     files = ["launch.json", "stage_a.json", "stage_c.json", "latents_opt.pt", "output.rgb.npy",
              "output.pcm.npy", "output.aligned.npy", "output.mp4"]
     files.extend(f"{kind}-rank{i}.json" for kind in ("steps", "result") for i in range(4))
-    return dict(schema="1.4.1", l0=launch, l1=rows,
+    return dict(schema="1.4.1" if legacy else "1.5-bt709", l0=launch, l1=rows,
                 l2=dict(shape=list(rgb.shape), frames=[bytes_hash(f) for f in rgb], window=window),
                 l3=dict(raw_samples=len(raw), raw_sha256=bytes_hash(raw)),
                 l4=dict(samples=samples, aligned_sha256=bytes_hash(aligned)),
@@ -206,7 +213,8 @@ def verify(root, name, digest, commit, pin):
     receipt = json.loads(data)
     for file, expected in receipt["files"].items():
         require(sha(checked(root, file)) == expected, "Artifact changed: " + file)
-    require(evidence(root, commit, pin) == receipt, "Receipt facts disagree with evidence")
+    require(evidence(root, commit, pin, legacy=receipt.get("schema") == "1.4.1") == receipt,
+            "Receipt facts disagree with evidence")
     return receipt
 
 
