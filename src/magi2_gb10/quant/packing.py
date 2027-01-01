@@ -228,6 +228,57 @@ def cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(dot / denom)
 
 
+def expert_cosines(w, codes, scales, global_scale):
+    """Accumulate one FP64 cosine per expert, decoding bounded row slabs in parallel."""
+    batch, rows, width = w.shape
+    groups = width // 16
+    if (batch < 1 or width % 64 or rows % 128 or codes.shape != (batch, rows, width // 2)
+            or scales.shape != (batch, rows, groups) or global_scale.shape != (batch,)):
+        raise ValueError("Incompatible expert audit tensors")
+    table = torch.cat((E2M1_LUT, -E2M1_LUT))
+    dot, norm_x, norm_y = torch.zeros((3, batch), dtype=torch.float64).unbind()
+    block = max(128, (4_194_304 // (batch * width) // 128) * 128)
+    for start in range(0, rows, block):
+        sl = slice(start, start + block)
+        q = codes[:, sl]
+        values = torch.stack((q >> 4, q & 15), dim=-1).reshape(batch, -1, groups, 16)
+        # Each group of 128 rows is independently swizzled.
+        s = unswizzle_128x4(scales[:, sl].reshape(-1, groups)).reshape(batch, -1, groups)
+        factor = s.float() * global_scale[:, None, None].float()
+        y = (table[values.long()] * factor[..., None]).reshape(batch, -1).double()
+        x = w[:, sl].reshape(batch, -1).double()
+        dot += (x * y).sum(1)
+        norm_x += (x * x).sum(1)
+        norm_y += (y * y).sum(1)
+    return dot / (norm_x * norm_y).sqrt().clamp_min(1e-12)
+
+
+def expert_floor(cosines):
+    if (cosines.ndim != 1 or not cosines.numel() or not torch.isfinite(cosines).all()
+            or (cosines < .985).any() or (cosines > 1.000001).any()):
+        raise ValueError("NVFP4 all-expert lower bound failed")
+    return float(cosines.min())
+
+
+def _publish(path, writer):
+    from tempfile import NamedTemporaryFile
+    from magi2_gb10.quant.stage import durable_move
+
+    if path.is_symlink():
+        raise ValueError("Unsafe quantization destination")
+    with NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        tmp = pathlib.Path(file.name)
+    try:
+        writer(tmp)
+        if path.exists():
+            if sha256_file(path) != sha256_file(tmp):
+                raise FileExistsError(f"Conflicting part from a previous run: {path}")
+        else:
+            durable_move(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def quantize_moe_shard(shard_path: pathlib.Path, out_root: pathlib.Path, world_size: int = 4) -> dict:
     m = SHARD_RE.match(shard_path.name)
     if not m:
@@ -239,8 +290,12 @@ def quantize_moe_shard(shard_path: pathlib.Path, out_root: pathlib.Path, world_s
     layer_dir = out_root / f"layer_{layer_idx:02d}"
     layer_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = layer_dir / "manifest.json"
+    if layer_dir.is_symlink() or manifest_path.is_symlink() or world_size != 4:
+        raise ValueError("Expected a private EP4 layer directory")
     if manifest_path.exists():
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
+        from magi2_gb10.quant.stage import seal
+
+        return seal(layer_idx, deep=True, source=shard_path, packed=layer_dir)
 
     t0 = time.time()
     prefix = f"block.layers.{layer_idx}."
@@ -267,9 +322,7 @@ def quantize_moe_shard(shard_path: pathlib.Path, out_root: pathlib.Path, world_s
                 shared_tensors[k] = t.contiguous()
 
         shared_path = layer_dir / "shared_dense_mxfp8.safetensors"
-        tmp_shared = shared_path.with_suffix(".safetensors.tmp")
-        save_file(shared_tensors, str(tmp_shared))
-        os.replace(tmp_shared, shared_path)
+        _publish(shared_path, lambda p: save_file(shared_tensors, str(p)))
         del shared_tensors
 
         # 2. Tier 2 (EP-4 sharded SM121 4/6 NVFP4, streaming 1 rank = 4 heads = 1024 experts at a time via pread!)
@@ -310,14 +363,11 @@ def quantize_moe_shard(shard_path: pathlib.Path, out_root: pathlib.Path, world_s
                     q_all[off:end] = qb
                     s_all[off:end] = sb
                     g_all[off:end] = gb
-                    # Sample first expert of every 256-expert head for parity audit
-                    if off % 256 == 0:
-                        dq = dequantize_nvfp4_46_one(qb[0], sb[0], gb[0])
-                        c_val = cosine_sim(wb[0], dq)
-                        if not math.isfinite(c_val):
-                            raise RuntimeError(f"Non-finite NVFP4 cos on layer {layer_idx} rank {r} {tag}")
-                        cos_samples.append(c_val)
-                min_cos = min(cos_samples)
+                    cos_samples.append(expert_cosines(wb, qb, sb, gb))
+                cosines = torch.cat(cos_samples)
+                if cosines.numel() != per_rank:
+                    raise ValueError("Incomplete expert audit")
+                min_cos = expert_floor(cosines)
                 audit_nvfp4[f"rank{r}.{tag}"] = round(min_cos, 6)
                 if not math.isfinite(min_cos) or min_cos < 0.985:
                     raise RuntimeError(
@@ -328,9 +378,7 @@ def quantize_moe_shard(shard_path: pathlib.Path, out_root: pathlib.Path, world_s
                 rank_out[full_key + ".nvfp4_global_scale"] = g_all
 
             rp = layer_dir / f"rank{r}_moe_nvfp4.safetensors"
-            tmp_rp = rp.with_suffix(".safetensors.tmp")
-            save_file(rank_out, str(tmp_rp))
-            os.replace(tmp_rp, rp)
+            _publish(rp, lambda p: save_file(rank_out, str(p)))
             rank_files[rp.name] = {"size": rp.stat().st_size, "sha256": sha256_file(rp)}
             fadvise_dontneed(rp)
             del rank_out
@@ -351,6 +399,7 @@ def quantize_moe_shard(shard_path: pathlib.Path, out_root: pathlib.Path, world_s
         "source_shard": shard_path.name,
         "source_size": shard_path.stat().st_size,
         "world_size": world_size,
+        "experts_checked_per_projection": per_rank,
         "elapsed_s": elapsed_s,
         "output_total_gb": round(total_out_gb, 3),
         "compression_ratio": round(shard_path.stat().st_size / sum(v["size"] for v in out_files.values()), 3),
@@ -361,9 +410,7 @@ def quantize_moe_shard(shard_path: pathlib.Path, out_root: pathlib.Path, world_s
         "files": out_files,
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    tmp_m = manifest_path.with_suffix(".json.tmp")
-    tmp_m.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    os.replace(tmp_m, manifest_path)
+    _publish(manifest_path, lambda p: p.write_text(json.dumps(manifest, indent=2), encoding="utf-8"))
     return manifest
 
 

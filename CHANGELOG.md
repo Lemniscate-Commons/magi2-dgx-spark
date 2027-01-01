@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.5.0.dev0 (unreleased)
+
+* Added an opt-in, bounded Stage-A cache, pinned hard-cut rerolls, independent rollback,
+  a strict 30-second two-clip join and a Chinese prompt preflight.
+* Added optional composition thumbnails and a manual, rank-symmetric queue stop.
+  The update also measures protected INT8 routing and the individual Path A phases.
+* New media receipts explicitly convert the tagged BT.709 matrix. The read-only
+  verification path for pinned 1.4.1 receipts retains its historical conversion.
+* Quantization checks every expert in new packs and verifies complete layer seals
+  on resume. Existing sampled audits remain historical. No weights are distributed.
+* The numerical engine remains on profile v1.4. No change to the solver, routing
+  arithmetic, GPU kernels or communication topology.
+
 ## v1.4.1 — 2027-01-01
 
 Runtime policy consensus and explicit guards survive Python optimization (`-O`). Each job binds the first image and four-rank weight inventory (including `Wan2.2_VAE.pth` across ranks 0–3), records host memory, preserves raw artifacts if `--loudnorm` rejects delivery, verifies decoded video fidelity against pre-encode RGB plus exact 1024-sample AAC packet cadence (`asetpts=N`), and publishes atomically after four-rank verification. New public request files reproduce the Tokyo Rain and Rainforge inputs. The numerical schedule and Tier-0 kernels stay unchanged on profile v1.4 (full eight-pair + 2 s anchor bit-exact seal completed on `f7cfbac`; final non-numerical hardening fixes verified via a three-anchor short reseal exception). Published timings below belong to earlier revisions.

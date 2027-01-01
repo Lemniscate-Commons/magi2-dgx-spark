@@ -25,18 +25,26 @@ def main():
     root = args.root
     if not (root / "base").is_dir():
         ap.error("missing base directory")
+    from magi2_gb10.quant.stage import seal
+
+    verified = set()
     while not (root / "STOP_QUANT").exists():
         missing = []
         for idx in range(4, 40):
             name = f"base/model-{idx:05d}-of-00041.safetensors"
             path = root / name
-            if (root / f"quant_46/layer_{idx - 2:02d}/manifest.json").exists():
+            output = root / f"quant_46/layer_{idx - 2:02d}"
+            if (output / "manifest.json").exists():
+                if idx not in verified:
+                    seal(idx - 2, deep=True, source=path, packed=output)
+                    verified.add(idx)
                 continue
             if not path.is_file() or path.with_suffix(".safetensors.part").exists():
                 missing.append(name)
                 continue
             verify(path, name)
             result = quantize_moe_shard(path, root / "quant_46")
+            verified.add(idx)
             print(name, result["min_nvfp4_cos"], result["min_mxfp8_cos"], flush=True)
         if not missing:
             return

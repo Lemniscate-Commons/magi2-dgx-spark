@@ -2,6 +2,11 @@
 
 [English](README.md) · 简体中文
 
+**当前为 1.5.0.dev0 开发分支，已发布基线仍为 v1.4.1。**
+新增[条件缓存](docs/STAGE_A_CACHE.md)、[可撤销单镜重抽](docs/HARD_CUTS.md)、
+[严格 30 秒交付与中文提示词工作流](docs/EXACT_DELIVERY.md)、
+[构图预览、人工取消和量化恢复](docs/DIRECTOR.md)。
+
 [![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
 下列速度和驻留记录均来自 v1.4.0 实测。在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻（`69.24 GiB/机`）、四机 0 新增换出页、0 字节显存泄漏、全回执可核验**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p 15 秒七图 `26 分 12.56 秒`（Quality）/ `19 分 56.90 秒`（Draft）** 稳定生成。

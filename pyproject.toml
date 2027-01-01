@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magi2-4xgb10"
-version = "1.4.1"
+version = "1.5.0.dev0"
 description = "Single-process resident MAGI-2 (482B) inference with 4-node dense sharding, BF16 Local-Q, peer-major QK gate, protected SM121 INT8 MoE, paired UniPC2 draft tier and mixed BF16-conv SP-4 VAE on four NVIDIA GB10 nodes"
 readme = "README.md"
 requires-python = ">=3.12"

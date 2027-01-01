@@ -56,16 +56,48 @@ def header(p):
         return h, 8 + n
 
 
-def seal(l, deep=False):
-    p = ROOT / layer(l)
-    m = json.loads((p / "manifest.json").read_text())
+def _sync_parent(path):
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def durable_move(src, dst):
+    """Publish only on the same file system. Never replace another completed file."""
+    require(src.is_file() and not src.is_symlink(), src)
+    with src.open("r+b") as f:
+        os.fsync(f.fileno())
+    os.link(src, dst)
+    _sync_parent(dst)
+    src.unlink()
+    _sync_parent(src)
+
+
+def seal(l, deep=False, *, source=None, packed=None):
+    require(l in LAYERS, "Unexpected layer")
+    p = packed if packed is not None else ROOT / layer(l)
+    path = p / "manifest.json"
+    require(not p.is_symlink() and path.is_file() and not path.is_symlink(), path)
+    m = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(m, dict) and {"format", "world_size", "layer", "source_shard", "source_size",
+            "audit_nvfp4", "audit_mxfp8", "min_nvfp4_cos", "min_mxfp8_cos", "files"} <= m.keys(), path)
     s = shard(l + 2)
     require(
         (m["format"], m["world_size"], m["layer"], m["source_shard"], m["source_size"])
         == ("magi2_sm121_46_nvfp4_mxfp8_v1", 4, l, Path(s).name, PINS[s][0]),
         p,
     )
-    require((ROOT / s).stat().st_size == m["source_size"], s)
+    raw = source if source is not None else ROOT / s
+    require(raw.is_file() and raw.name == Path(s).name and raw.stat().st_size == m["source_size"], s)
+    if deep:
+        verify(raw, s)
+    if "experts_checked_per_projection" in m:
+        require(m["experts_checked_per_projection"] == 1024, "Incomplete all-expert audit")
+        require(set(m["audit_nvfp4"]) == {f"rank{rank}.{tag}" for rank in range(4)
+                for tag in ("W_gate_up", "W_down")}, "Wrong expert audit keys")
     for typ, limit in (("nvfp4", 0.985), ("mxfp8", 0.998)):
         vals = list(m["audit_" + typ].values())
         require(
@@ -78,7 +110,8 @@ def seal(l, deep=False):
     for k, v in m["files"].items():
         f = p / k
         require(
-            f.stat().st_size == v["size"] == quant_size(l, k) and re.fullmatch("[0-9a-f]{64}", v["sha256"]), f
+            not f.is_symlink() and f.is_file() and f.stat().st_size == v["size"] == quant_size(l, k)
+            and re.fullmatch("[0-9a-f]{64}", v["sha256"]), f
         )
         if deep:
             require(sha(f) == v["sha256"], f)
@@ -99,7 +132,7 @@ def split_header(l):
 
 
 def extract(l):
-    seal(l)
+    seal(l, deep=True)
     src = ROOT / shard(l + 2)
     dst = ROOT / layer(l) / SPLIT
     key, pre = split_header(l)
@@ -128,7 +161,7 @@ def extract(l):
         test = dst if exists else Path(w.name)
         require(sha(test) == digest.hexdigest() and list(header(test)[0]) == [key], test)
         if not exists:
-            os.replace(test, dst)
+            durable_move(test, dst)
     return dict(layer=l, bytes=dst.stat().st_size, sha256=digest.hexdigest(), reused=exists)
 
 
@@ -164,7 +197,7 @@ def audit(deep=True):
         path = ROOT / shard(i)
         keys, _ = header(path)
         require(set(keys) == {k for k, v in index.items() if v == path.name}, path)
-        if deep and shard(i) in PINS:
+        if deep and shard(i) in PINS and i not in range(4, 40):
             verify(path, shard(i))
     if deep:
         verify(ROOT / "base/audio_latent_stats.safetensors", "base/audio_latent_stats.safetensors")
@@ -175,6 +208,7 @@ def audit(deep=True):
 
 def copy(src, dst, digest=None):
     """Resume a verified prefix. Never replace a conflicting completed file."""
+    require(not dst.is_symlink(), dst)
     if src.resolve() == dst.resolve():
         require(src.is_file() and (not digest or sha(src) == digest), src)
         return
@@ -184,7 +218,7 @@ def copy(src, dst, digest=None):
         require(sha(dst) == expected, f"conflicting destination {dst}")
         return
     tmp = dst.with_name(dst.name + ".part")
-    require(not tmp.is_symlink(), tmp)
+    require(not tmp.is_symlink() and (not tmp.exists() or tmp.stat().st_nlink == 1), tmp)
     with src.open("rb") as reader:
         offset = tmp.stat().st_size if tmp.exists() else 0
         if offset:
@@ -204,14 +238,14 @@ def copy(src, dst, digest=None):
             out.flush()
             os.fsync(out.fileno())
     require(sha(tmp) == expected, tmp)
-    tmp.rename(dst)
+    durable_move(tmp, dst)
 
 
-def plan(rank):
+def plan(rank, *, deep=True):
     """Yield (source, relative destination, optional pinned digest)."""
     require(rank in range(4), rank)
     for i in LAYERS:
-        manifest = seal(i)
+        manifest = seal(i, deep=deep)
         for name in (expert(rank), DENSE, SPLIT, "manifest.json"):
             rel = Path(layer(i)) / name
             yield ROOT / rel, rel, manifest["files"].get(name, {}).get("sha256")
@@ -246,7 +280,7 @@ def stage(rank, dry_run):
     dest = MODEL / f"ep4_ready/rank{rank}"
     encoder = ROOT / "text_encoder"
     tp = dest / "text_encoder_tp4"
-    jobs = [(src, dest / rel, digest) for src, rel, digest in plan(rank)]
+    jobs = [(src, dest / rel, digest) for src, rel, digest in plan(rank, deep=not dry_run)]
     jobs.extend(media(rank))
     for src in sorted(encoder.iterdir()):
         if (
@@ -275,7 +309,7 @@ def stage(rank, dry_run):
         if final.exists():
             require(sha(final) == sha(packed), final)
         else:
-            packed.rename(final)
+            durable_move(packed, final)
     print("ready", dest)
 
 

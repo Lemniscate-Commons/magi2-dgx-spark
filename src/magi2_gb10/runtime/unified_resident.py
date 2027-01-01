@@ -24,6 +24,7 @@ import time
 from types import SimpleNamespace
 
 
+from magi2_gb10.runtime.director import Cancelled
 from magi2_gb10.runtime.job_spec import (
     MAX_INT8_MOE_TOKENS,
     PRESETS,
@@ -193,6 +194,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cond-cache-dir", help="Private Stage-A disk cache on rank zero (default off)")
     ap.add_argument("--cond-cache-entries", type=int, default=4)
     ap.add_argument("--cond-cache-mib", type=int, default=256)
+    ap.add_argument("--preview-vae", help="Local Turbo VAE for reduced composition previews on rank zero")
+    ap.add_argument("--preview-steps", type=int, nargs="+", help="Zero-based observation steps (default 1 and 2)")
+    ap.add_argument("--preview-jobs", nargs="+", help="Restrict previews to these queue job names")
+    ap.add_argument("--cancel-file", help="Any rank can request a manual queue stop with a regular file")
     ap.add_argument("--weight-manifest")
     ap.add_argument("--weight-sha256")
     ap.add_argument("--expected-latents", help="Pinned regression table keyed by queue job ID")
@@ -259,7 +264,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ap.error("Stage-A cache limits must be positive")
     if args.image and args.no_image:
         ap.error("Choose one of --image and --no-image")
-    return resolve_schedule(args)
+    args = resolve_schedule(args)
+    if (args.preview_steps or args.preview_jobs) and not args.preview_vae:
+        ap.error("Preview options require --preview-vae")
+    if args.preview_jobs and not args.jobs:
+        ap.error("--preview-jobs requires --jobs")
+    if args.preview_vae:
+        if args.preview_steps is None:
+            args.preview_steps = [s for s in (1, 2) if s < args.limit + args.probe_start] or [0]
+        if (len(set(args.preview_steps)) != len(args.preview_steps) or
+                any(i < 0 or i >= args.limit + args.probe_start for i in args.preview_steps)):
+            ap.error("Preview indices must be unique and within the run")
+    return args
 
 
 def _load_runtime_deps() -> dict:
@@ -626,7 +642,7 @@ class ResidentRun:
         except Exception as first:
             try:
                 trace.end()
-                trace.data["failed_phase"] = trace.job
+                trace.data["cancelled_phase" if isinstance(first, Cancelled) else "failed_phase"] = trace.job
                 trace.flush()
             except Exception as secondary:
                 first.add_note(f"Trace cleanup failed: {secondary!r}")
@@ -864,6 +880,78 @@ class ResidentRun:
         cond = self.primary(media, "Condition encoding failed")
         return d.parallel.broadcast_object(cond)
 
+    def _gather_control(self, value):
+        peers = [None] * 4
+        self.dist.all_gather_object(peers, value)
+        return peers
+
+    def _cancel_boundary(self, completed):
+        from magi2_gb10.runtime.director import Cancelled, cancelled
+
+        if cancelled(self.args.cancel_file, self._gather_control):
+            raise Cancelled(completed)
+
+    def _director(self, seq, out):
+        from magi2_gb10.runtime.director import PreviewSequence, headroom, render
+
+        args = self.args
+        if not args.preview_vae or (args.preview_jobs and out.name not in args.preview_jobs):
+            return seq
+        previews = self.trace.data["previews"] = []
+
+        def selected(i):
+            if i not in args.preview_steps:
+                return False
+            free, available = self.local(lambda: (self._memfree_kib(0), self.d.usage()[0]),
+                                         "Preview memory probe failed")
+            peers = self._gather_control((free, available))
+            allowed = headroom(free, available, self._gather_control)
+            previews.append(dict(step=i, min_free_kib=min(x[0] for x in peers),
+                                 min_available_kib=min(x[1] for x in peers),
+                                 state="allowed" if allowed else "skipped_headroom"))
+            return allowed
+
+        def observe(i, video, ts, velocity):
+            return render(args.preview_vae, i, video, ts, velocity, out)
+
+        def execute(fn):
+            # The diagnostic is never in the solver's feedback path. Local failures
+            # are recorded without introducing a decision about a shot's quality.
+            def attempt():
+                try:
+                    return fn()
+                except (OSError, ImportError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                    return dict(state="skipped_error", error=type(exc).__name__)
+
+            result = self.primary(attempt, "Preview failed")
+            update = [result]
+            self.dist.broadcast_object_list(update, src=0)
+            previews[-1].update(update[0])
+            self.primary(lambda: _save_json(out / "previews.json", previews), "Preview receipt failed")
+            self._collect()
+            self.dist.barrier()
+
+        return PreviewSequence(seq, selected, observe, execute)
+
+    def _cancelled(self, name, out, completed):
+        self.anchor_rgb = None
+        self._collect()
+        self.dist.barrier()
+        self._release("cancelled", "manual", self.d.usage()[0])
+        self.dist.barrier()
+        self.checkpoint("cancelled")
+        final = self.checkpoints[-1]
+        summary = dict(cancelled=True, full_generation=False, rank=self.rank, name=name,
+                       completed_steps=completed, load_count=self.load_count,
+                       pswpout_delta=final["pswpout"] - self.start_pages,
+                       resident_growth_bytes=final["resident_growth_bytes"],
+                       **self.local(transport, "NCCL transport check failed"))
+        self.trace.data.update(cancelled=True, final=final, cleanups=self.events)
+        self.local(self.trace.flush, "Cancel trace write failed")
+        self.save(out / f"cancelled-rank{self.rank}.json", summary)
+        print("CANCELLED", name, completed, flush=True)
+        return {"summary": summary}
+
     def denoise(self, cond, spec, out):
         args, d, t = self.args, self.d, self.torch
         stop = args.probe_start + args.limit
@@ -959,6 +1047,7 @@ class ResidentRun:
         def evaluate(*a, **kw):
             nonlocal last
             i = len(records)
+            self._cancel_boundary(i)
             available, pages = d.usage()
             reason = self.lockstep_reason(i, args.steps, available)
             if reason:
@@ -1045,7 +1134,7 @@ class ResidentRun:
         try:
             video, audio = d.flow.run(
                 evaluate,
-                seq,
+                self._director(seq, out),
                 video=video,
                 audio=audio,
                 first_frame=first,
@@ -1057,6 +1146,7 @@ class ResidentRun:
                 schedule=args.step_schedule,
                 solver=args.solver,
             )
+            self._cancel_boundary(len(records))
             t.cuda.synchronize()
             elapsed = time.perf_counter() - start
             exact = None if first is None else bool(t.equal(video[:, :1], first.to(video)))
@@ -1239,8 +1329,14 @@ class ResidentRun:
                     raise ValueError("Weight files changed after verification")
             self.local(unchanged, "Weight identity changed")
         cond = self._phase("stage_a", lambda: self.encode(request, spec, out))
-        lat, timings = self._phase("stage_b", lambda cond=cond: self.denoise(cond, spec, out))
+        stopped = None
+        try:
+            lat, timings = self._phase("stage_b", lambda cond=cond: self.denoise(cond, spec, out))
+        except Cancelled as exc:
+            stopped = exc.completed
         del cond
+        if stopped is not None:
+            return self._cancelled(name, out, stopped)
         stats = None
         if self.args.limit == self.args.steps or self.args.decode_probe:
             stats = self._phase("stage_c", lambda lat=lat: self.decode(lat, spec, out))
@@ -1296,6 +1392,8 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
     root = Path(args.run_dir).expanduser().resolve()
     for _, spec in jobs:
         _validate_args(args, spec)
+    if args.preview_jobs and not set(args.preview_jobs) <= {name for name, _ in jobs}:
+        raise ValueError("Unknown preview job")
     if args.dry_run:
         entries = [_summary(args, name, spec, root / name if name else root) for name, spec in jobs]
         result = {"mode": "unified_resident", "jobs": entries} if args.jobs else entries[0]
@@ -1336,6 +1434,8 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
                 if not args.jobs:
                     return result
                 results.append(result["summary"])
+                if result["summary"].get("cancelled"):
+                    return {"cancelled": True, "jobs": results, "load_count": session.load_count}
                 del result
             return {"jobs": results, "load_count": session.load_count}
     finally:
