@@ -2,14 +2,11 @@
 
 import argparse, json, time, gc
 import numpy as np
-import os
-import subprocess
-import tempfile
 from magi2_gb10.paths import MODEL
 from pathlib import Path
 from types import SimpleNamespace
 
-import soundfile
+from magi2_gb10.runtime.delivery import mux_verified
 import torch
 from magi2_gb10.runtime.attention_backend import install
 
@@ -18,88 +15,7 @@ from inference.pipeline import pipeline as pipe
 
 
 def mux(frames, audio, fps, path, loudnorm=False):
-    _, h, w, _ = frames.shape
-    tmp = path.with_suffix(".part.mp4")
-    with tempfile.TemporaryDirectory() as d:
-        wav = Path(d) / "audio.wav"
-        soundfile.write(wav, audio, 44100, subtype="FLOAT")
-        af = []
-        if loudnorm:
-            target = "loudnorm=I=-14:TP=-1:LRA=11"
-            probe = subprocess.run(
-                [
-                    pipe.FFMPEG,
-                    "-hide_banner",
-                    "-i",
-                    str(wav),
-                    "-af",
-                    target + ":print_format=json",
-                    "-f",
-                    "null",
-                    "-",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            stats = json.loads(probe.stderr[probe.stderr.rfind("{") : probe.stderr.rfind("}") + 1])
-            path.with_suffix(".loudness.json").write_text(json.dumps(stats, indent=2))
-            filt = target + ":linear=true:offset=" + stats["target_offset"]
-            for key in ("i", "tp", "lra", "thresh"):
-                filt += ":measured_" + key + "=" + stats["input_" + key]
-            af = [
-                "-af",
-                filt + ",aresample=44100,apad,atrim=end_sample=" + str(len(audio)),
-            ]
-        cmd = [
-            pipe.FFMPEG,
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            f"{w}x{h}",
-            "-r",
-            str(fps),
-            "-i",
-            "pipe:0",
-            "-i",
-            str(wav),
-            "-vf",
-            "scale=out_color_matrix=bt709:out_range=tv",
-            "-colorspace",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_range",
-            "tv",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "14",
-            "-preset",
-            "slow",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "320k",
-            "-ar",
-            "44100",
-            *af,
-            "-shortest",
-            "-movflags",
-            "+faststart",
-            str(tmp),
-        ]
-        subprocess.run(cmd, input=frames.tobytes(), check=True)
-        os.replace(tmp, path)
+    return mux_verified(pipe.FFMPEG, frames, audio, fps, path, loudnorm)
 
 
 @torch.no_grad()

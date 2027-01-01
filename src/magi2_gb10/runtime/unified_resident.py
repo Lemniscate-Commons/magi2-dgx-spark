@@ -1089,18 +1089,21 @@ class ResidentRun:
             if args.limit < args.steps:
                 stats["probe_only"] = True
             else:
-                path = out / "output.mp4"
+                path = out / ".staged.mp4"
                 if args.save_artifacts:
                     rgb_path = out / "output.rgb.npy"
                     pcm_path = out / "output.pcm.npy"
                     np.save(rgb_path, rgb)
                     np.save(pcm_path, raw)
-                    self._phase_files.setdefault("stage_c", []).extend([rgb_path, pcm_path])
+                    np.save(out / "output.aligned.npy", pcm)
+                    self._phase_files.setdefault("stage_c", []).extend([rgb_path, pcm_path, out / "output.aligned.npy"])
                 clock = time.perf_counter()
-                d.mux(rgb, pcm, spec["fps"], path, loudnorm=args.loudnorm)
+                stats["audio"] = d.mux(rgb, pcm, spec["fps"], path, loudnorm=args.loudnorm)
+                if not stats["audio"] or stats["audio"]["samples"] != count:
+                    raise ValueError("Missing AAC readback")
                 self._phase_files.setdefault("stage_c", []).append(path)
                 stats["mux_s"] = time.perf_counter() - clock
-                stats["output_mp4"] = str(path)
+                stats["output_mp4"] = "output.mp4"
                 with path.open("rb") as f:
                     stats["output_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
             _save_json(out / "stage_c.json", stats)
@@ -1172,6 +1175,9 @@ class ResidentRun:
             **{k: timings[k] for k in ("latents_sha256", "video_sha256", "audio_sha256")},
         )
         self.save(out / f"result-rank{self.rank}.json", summary)
+        if summary["full_generation"]:
+            self.verify(final["pswpout"] == self.start_pages, "Refusing MP4 publication after swap")
+            self.primary(lambda: (out / ".staged.mp4").replace(out / "output.mp4"), "MP4 publish failed")
         print(
             "END_REQUEST",
             name,

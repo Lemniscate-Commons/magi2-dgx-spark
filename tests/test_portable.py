@@ -809,6 +809,7 @@ class PortableChecks(unittest.TestCase):
         def fake_mux(frames, audio, fps, path, loudnorm=False):
             observed["mux_audio_shape"] = audio.shape
             path.write_bytes(b"mp4")
+            return {"samples": len(audio)}
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -976,7 +977,7 @@ class PortableChecks(unittest.TestCase):
                 self.assertEqual(row["resident_growth_bytes"], 0)
             for job_id in ("one", "two"):
                 hygiene = json.loads((root / "queue" / job_id / "artifact_hygiene.json").read_text())
-                self.assertEqual([h["file"] for h in hygiene], ["output.mp4"])
+                self.assertEqual([h["file"] for h in hygiene], [".staged.mp4"])
             self.assertFalse(json.loads((root / "queue/two/stage_c.json").read_text())["frame0_replaced"])
             self.assertTrue(json.loads((root / "queue/one/stage_c.json").read_text())["frame0_replaced"])
             self.assertEqual(len(json.loads((root / "queue/residency-rank0.json").read_text())), 3)
