@@ -46,6 +46,7 @@ class Negative(unittest.TestCase):
         torch.save(dict(video=torch.zeros(1), audio=torch.ones(2), fps=12.5), base / "latents_opt.pt")
         for i in range(4):
             write(base / f"result-rank{i}.json", dict(rank=i, name="fixture", preset="draft", steps=10,
+                  profile="v1.4", solver="unipc2", comparable_group="draft-u10",
                   full_generation=True, finite=True, socket_fallback=False, ib_channels=136,
                   resident_growth_bytes=0, pswpout_delta=0, pinned_growth_bytes=0, pinned_bytes=0,
                   rss_growth_bytes=0, generation_sha256=PIN, delivery_sha256=PIN,
@@ -75,6 +76,30 @@ class Negative(unittest.TestCase):
         write(path, {**json.loads(path.read_bytes()), **changes})
         with self.assertRaises(ValueError):
             issue(self.root, COMMIT, PIN, "new.json")
+
+    def test_22_contradictory_schedule(self):
+        write(self.root / "steps-rank1.json", [{"step": j} for j in range(16)])
+        self.mutate_rank(preset="quality", steps=16, solver="euler", comparable_group="quality-e16")
+
+    def test_23_false_identity(self):
+        for key, value in (("profile", "v1.3"), ("solver", "euler"), ("comparable_group", "quality-e16")):
+            self.mutate_rank(**{key: value})
+
+    def test_24_draft_with_skip(self):
+        write(self.root / "steps-rank1.json", [{"step": j, "skipped": j == 6} for j in range(10)])
+        with self.assertRaises(ValueError):
+            issue(self.root, COMMIT, PIN, "unexpected.json")
+
+    def test_25_last_duration_and_aac(self):
+        from magi2_gb10.runtime.receipt import video_end
+        from unittest.mock import patch
+        with self.assertRaises(ValueError):
+            video_end(0, 41*1024-1, 1023, 12800, 41, 12.5)
+        with self.assertRaises(ValueError):
+            video_end(0, 41*1024, 1023, 12800, 41, 12.5)
+        with patch("magi2_gb10.runtime.exact_delivery.audio_packets", side_effect=ValueError("AAC timing")):
+            with self.assertRaisesRegex(ValueError, "AAC timing"):
+                issue(self.root, COMMIT, PIN, "bad-aac.json")
 
     def test_01_missing(self):
         (self.root / "result-rank2.json").unlink()

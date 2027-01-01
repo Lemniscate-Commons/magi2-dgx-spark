@@ -242,11 +242,11 @@ def copy(src, dst, digest=None):
 
 
 def plan(rank, *, deep=True):
-    """Yield (source, relative destination, optional pinned digest)."""
+    """Rank-relative runtime files. Keep audit sidecars out of the inference inventory."""
     require(rank in range(4), rank)
     for i in LAYERS:
         manifest = seal(i, deep=deep)
-        for name in (expert(rank), DENSE, SPLIT, "manifest.json"):
+        for name in (expert(rank), DENSE, SPLIT):
             rel = Path(layer(i)) / name
             yield ROOT / rel, rel, manifest["files"].get(name, {}).get("sha256")
     for name in [shard(i) for i in (1, 2, 3, 40, 41)] + ["base/model.safetensors.index.json"]:
@@ -268,12 +268,18 @@ def media(rank=0):
     for name in (
         "base/audio_latent_stats.safetensors",
         "ear_vae/pretrained_weight/ear_vae_44k.pyt",
-        "turbo_vae/config.json",
-        "turbo_vae/model.safetensors",
     ):
-        if name.startswith("turbo_vae/") and not (ROOT / "turbo_vae").is_dir():
-            continue
         yield ROOT / name, MODEL / name, PINS.get(name, (None, None))[1]
+
+
+def sidecars(rank):
+    """Stage the original per-layer audits and optional rank-zero preview assets."""
+    for i in LAYERS:
+        rel = Path(layer(i)) / "manifest.json"
+        yield ROOT / rel, MODEL / f"ep4_ready/rank{rank}" / rel, None
+    if rank == 0 and (ROOT / "turbo_vae").is_dir():
+        for name in ("turbo_vae/config.json", "turbo_vae/model.safetensors"):
+            yield ROOT / name, MODEL / name, PINS.get(name, (None, None))[1]
 
 
 def stage(rank, dry_run):
@@ -282,6 +288,7 @@ def stage(rank, dry_run):
     tp = dest / "text_encoder_tp4"
     jobs = [(src, dest / rel, digest) for src, rel, digest in plan(rank, deep=not dry_run)]
     jobs.extend(media(rank))
+    jobs.extend(sidecars(rank))
     for src in sorted(encoder.iterdir()):
         if (
             src.is_file()

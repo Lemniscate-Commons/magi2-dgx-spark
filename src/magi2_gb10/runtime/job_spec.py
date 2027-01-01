@@ -121,7 +121,10 @@ def resolve_request_spec(args):
 
 def queue(args):
     if args.config:
-        return [(None, resolve_request_spec(args))]
+        name = Path(args.run_dir).expanduser().name
+        if not re.fullmatch("[a-zA-Z0-9_-]+", name):
+            raise ValueError("Single-job output directory needs a path-safe run ID")
+        return [(name, resolve_request_spec(args))]
     path = Path(args.jobs).expanduser().resolve()
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     rows = raw.get("jobs") if isinstance(raw, dict) else raw

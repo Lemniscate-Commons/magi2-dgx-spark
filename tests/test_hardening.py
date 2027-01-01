@@ -130,7 +130,7 @@ class BindingTests(unittest.TestCase):
     def test_expected_files_binds_vae_all_four_ranks(self):
         from magi2_gb10.runtime.provenance import expected_files
         counts = [len(expected_files(Path("/models"), r)) for r in range(4)]
-        self.assertEqual(counts, [120, 118, 118, 118])
+        self.assertEqual(counts, [119, 117, 117, 117])
         for r in range(4):
             items = expected_files(Path("/models"), r)
             self.assertIn("vae/Wan2.2_VAE.pth", items)
@@ -194,6 +194,9 @@ class BindingTests(unittest.TestCase):
                 spec = dict(config="req.json", prompt="p", image=None, reference_groups=[],
                             resolution="540p", aspect_ratio="9:16", seconds=5.0, fps=12.5,
                             seed=121, width=None, height=None, frames=None)
+                from magi2_gb10.runtime.provenance import media_identity
+                run.dist = SimpleNamespace(broadcast_object_list=lambda data, src: None)
+                run._encoded_media = media_identity(spec)
                 with patch.object(resident, "transport", return_value={"ib_channels": 136, "socket_fallback": False}):
                     if allow:
                         run.generate(None, spec, {})

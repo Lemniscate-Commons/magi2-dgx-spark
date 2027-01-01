@@ -306,8 +306,10 @@ class PortableChecks(unittest.TestCase):
         with patch.object(stage, "seal", return_value={"files": {}}):
             for rank in range(4):
                 names = [rel for _, rel, _ in stage.plan(rank)]
-                self.assertEqual(len(names), 151)
-                self.assertEqual(len(set(names)), 151)
+                self.assertEqual(len(names), 115)
+                self.assertEqual(len(set(names)), 115)
+                audits = [p for _, p, _ in stage.sidecars(rank) if p.name == "manifest.json"]
+                self.assertEqual(len(set(audits)), 36)
                 experts = [p.name for p in names if "_moe_nvfp4" in p.name]
                 self.assertEqual(experts, [stage.expert(rank)] * 36)
 

@@ -1,12 +1,13 @@
 """Issue an exclusive, write-once receipt from an already completed generation."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
 
-from magi2_gb10.runtime.receipt import evidence, parser
-
 
 def issue(root, commit, pin, name="receipt.json"):
+    from magi2_gb10.runtime.receipt import evidence
+
     root = Path(root).resolve(strict=True)
     if Path(name).name != name:
         raise ValueError("Receipt must be inside run root")
@@ -17,6 +18,14 @@ def issue(root, commit, pin, name="receipt.json"):
     return hashlib.sha256(data).hexdigest()
 
 
-if __name__ == "__main__":
-    args = parser().parse_args()
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("root", type=Path)
+    cli.add_argument("--commit", required=True)
+    cli.add_argument("--weight-sha256", required=True)
+    args = cli.parse_args(argv)
     print(issue(args.root, args.commit, args.weight_sha256))
+
+
+if __name__ == "__main__":
+    main()

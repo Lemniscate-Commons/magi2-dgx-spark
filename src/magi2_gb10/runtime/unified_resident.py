@@ -336,7 +336,11 @@ def _load_runtime_deps() -> dict:
     }
 
 
-def _summary(args, name, spec, output):
+def _summary(args, name, spec, output, *, media_sha=None):
+    from magi2_gb10.runtime.provenance import media_identity
+
+    if media_sha is None:
+        media_sha = media_identity(spec, dry=args.dry_run)
     cfg_payload = dict(
         profile=args.profile,
         preset=args.preset,
@@ -366,11 +370,13 @@ def _summary(args, name, spec, output):
     execution = {k: v for k, v in vars(args).items() if k not in
                  ("run_dir", "config", "jobs", "image", "dry_run", "weight_manifest")}
     execution["launch_policy"] = policy()._asdict()
-    generation = {k: v for k, v in spec.items() if k != "config"}
+    generation = {k: v for k, v in spec.items() if k not in ("config", "image", "reference_groups")}
+    generation["media_sha256"] = media_sha
     generation.update({k: v for k, v in cfg_payload.items() if k != "vae_dtype"})
     for key in ("cache_thresh", "protect_id_refs", "protect_all_refs", "weight_sha256"):
         generation[key] = getattr(args, key)
     return dict(
+        media_sha256=media_sha,
         generation_sha256=digest(generation),
         execution_policy_sha256=digest(execution),
         delivery_sha256=digest(dict(delivery, fps=spec["fps"], frames=spec["frames"], seconds=spec["seconds"])),
@@ -870,6 +876,10 @@ class ResidentRun:
                 stats["reroll_request_sha256"] = row[4]
                 if status == "miss":
                     stats["cache_write"] = row[2].put(row[1], serialize(self.torch, pkg))
+            from magi2_gb10.runtime.provenance import media_identity
+
+            self._encoded_media = media_identity(spec)
+            stats["media_sha256"] = self._encoded_media
             _save_json(out / "stage_a.json", stats)
             if self.args.save_artifacts:
                 cond_path = out / "cond_opt.pt"
@@ -1099,6 +1109,7 @@ class ResidentRun:
             records.append(
                 dict(
                     step=i,
+                    solver=args.solver,
                     measured=i >= args.probe_start,
                     attention_kinds=kinds,
                     protected_layers=[layer for layer, kind in plan.calls if kind == "dense_bf16"],
@@ -1302,8 +1313,8 @@ class ResidentRun:
         return self.primary(finalize, "Rank zero failed to finalize Stage C")
 
     def generate(self, name, spec, request):
-        out = self.root / name if name else self.root
-        if name:
+        out = self.root / name if self.args.jobs else self.root
+        if self.args.jobs:
             self.local(out.mkdir, "Job directory creation failed")
         self.active_output = out
         self.events = []
@@ -1328,7 +1339,12 @@ class ResidentRun:
                 if any(identity(p.stat()) != old for p, old in self.inventory.items()):
                     raise ValueError("Weight files changed after verification")
             self.local(unchanged, "Weight identity changed")
+        from magi2_gb10.runtime.provenance import media_identity
+
+        media = [self.primary(lambda: media_identity(spec), "Cannot bind input media")]
+        self.dist.broadcast_object_list(media, src=0)
         cond = self._phase("stage_a", lambda: self.encode(request, spec, out))
+        self.verify(self.rank != 0 or self._encoded_media == media[0], "Media changed during encoding")
         stopped = None
         try:
             lat, timings = self._phase("stage_b", lambda cond=cond: self.denoise(cond, spec, out))
@@ -1347,7 +1363,7 @@ class ResidentRun:
         self.trace.data.update(cleanups=self.events, final=final, load_count=self.load_count)
         self.local(self.trace.flush, "Trace write failed")
         warm = sum(z["wall_s"] for z in self.trace.data["jobs"])
-        identity = _summary(self.args, name, spec, out)
+        identity = _summary(self.args, name, spec, out, media_sha=media[0])
         summary = dict(
             weight_manifest_sha256=self.manifest,
             pinned_bytes=final["pinned_bytes"], pinned_growth_bytes=final["pinned_growth_bytes"],
@@ -1361,6 +1377,8 @@ class ResidentRun:
             solver=self.args.solver,
             comparable_group=self.args.comparable_group,
             steps=len(timings["steps"]),
+            cache_steps=self.args.cache_steps,
+            step_schedule=self.args.step_schedule,
             warm_s=warm,
             full_generation=self.args.limit == self.args.steps,
             finite=timings["finite"],
@@ -1395,7 +1413,7 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
     if args.preview_jobs and not set(args.preview_jobs) <= {name for name, _ in jobs}:
         raise ValueError("Unknown preview job")
     if args.dry_run:
-        entries = [_summary(args, name, spec, root / name if name else root) for name, spec in jobs]
+        entries = [_summary(args, name, spec, root / name if args.jobs else root) for name, spec in jobs]
         result = {"mode": "unified_resident", "jobs": entries} if args.jobs else entries[0]
         print(json.dumps(result, indent=2))
         return result

@@ -75,6 +75,14 @@ def compare_frame(source, decoded):
     return psnr, mae, luma_diff
 
 
+def video_end(start, duration, last_duration, ticks_per_second, count, fps):
+    from fractions import Fraction
+
+    period = Fraction(ticks_per_second) / Fraction(fps)
+    require(start == 0 and duration == count * period and last_duration == period,
+            "Video track end or final-frame duration mismatch")
+
+
 def inspect_video(path, rgb, fps, samples, *, legacy=False):
     import av
     require(rgb.ndim == 4 and rgb.dtype == np.uint8 and rgb.shape[3] == 3 and len(rgb) > 0,
@@ -91,7 +99,12 @@ def inspect_video(path, rgb, fps, samples, *, legacy=False):
         require(v.codec_context.name == "h264" and a.codec_context.name == "aac" and
                 a.codec_context.sample_rate == RATE and a.codec_context.channels == 2 and a.start_time == 0 and
                 a.duration * a.time_base * RATE == samples, "Codec, start or AAC sample count")
+        last = None
         for packet in file.demux(v):
+            if not legacy and packet.size:
+                require(packet.pts is not None and packet.duration is not None, "Missing video sample timing")
+                if last is None or packet.pts > last[0]:
+                    last = (packet.pts, packet.duration)
             packets.update(bytes(packet))
             for frame in packet.decode():
                 idx = len(times)
@@ -111,6 +124,13 @@ def inspect_video(path, rgb, fps, samples, *, legacy=False):
                 maes.append(mae)
                 luma_diffs.append(luma_diff)
                 pixels.update(arr.tobytes())
+        if not legacy:
+            require(last is not None and last[0] + last[1] == v.duration, "Invalid final video packet")
+            video_end(v.start_time, v.duration, last[1], 1 / v.time_base, shape[0], fps)
+    if not legacy:
+        from magi2_gb10.runtime.exact_delivery import audio_packets
+
+        audio_packets(path, samples)
     validate_pts(times, fps, shape[0])
     mean_psnr = float(np.mean(psnrs))
     min_psnr = float(min(psnrs))
@@ -123,7 +143,10 @@ def inspect_video(path, rgb, fps, samples, *, legacy=False):
 
 
 def ranks(root, launch, pin):
+    from magi2_gb10.runtime.job_spec import PROFILES
+
     rows = []
+    schedules = []
     names = {f"result-rank{i}.json" for i in range(4)}
     require({p.name for p in root.glob("result-rank*.json")} == names, "Rank coverage")
     for i in range(4):
@@ -139,8 +162,27 @@ def ranks(root, launch, pin):
                 row["rss_growth_bytes"] <= 5 * 2**30, "Transport or residency")
         require(row["weight_manifest_sha256"] == pin, "Weight mismatch")
         steps = read(root, f"steps-rank{i}.json")
-        require([s["step"] for s in steps] == list(range(n)), "Step sequence")
+        require(isinstance(steps, list) and all(isinstance(s, dict) and type(s.get("step")) is int for s in steps)
+                and [s["step"] for s in steps] == list(range(n)), "Step sequence")
+        profile = row.get("profile")
+        draft = row["preset"] == "draft"
+        solver, group = ("unipc2", "draft-u10") if draft else ("euler", "quality-e16")
+        if profile != "v1.4":
+            require(not draft, "Legacy profile cannot run draft")
+            group = f"legacy-{profile}-euler-16"
+        require(profile in PROFILES and row.get("solver") == solver and row.get("comparable_group") == group
+                and type(row["steps"]) is int and row.get("step_schedule") is None, "Inconsistent schedule")
+        cache = row.get("cache_steps", [] if draft else [6, 8, 10, 12])
+        require(isinstance(cache, list) and all(type(v) is int and 0 <= v < n for v in cache)
+                and len(cache) == len(set(cache)) and (not draft or not cache), "Invalid cache schedule")
+        require(all(s.get("solver", solver) == solver and s.get("measured", True) is True
+                    and type(s.get("skipped", False)) is bool
+                    and (not s.get("skipped") or s["step"] in cache) for s in steps), "Solver or skip mismatch")
+        schedules.append((cache, [s.get("skipped", False) for s in steps]))
         rows.append(row)
+    require(all(item == schedules[0] for item in schedules), "Rank schedule mismatch")
+    for field in ("profile", "preset", "solver", "steps", "comparable_group", "media_sha256"):
+        require(all(row.get(field) == rows[0].get(field) for row in rows), "Rank mismatch: " + field)
     for key in ("generation_sha256", "execution_policy_sha256", "delivery_sha256",
                 "video_sha256", "audio_sha256"):
         require(re.fullmatch("[a-f0-9]{64}", rows[0][key]) and
@@ -157,9 +199,28 @@ def evidence(root, commit, pin, *, legacy=False):
             re.fullmatch("[a-f0-9]{64}", pin) and launch["weight_manifest_sha256"] == pin and
             launch["exit_codes"] == [0] * 4 and launch["run_id"], "Launch scope")
     rows = ranks(root, launch, pin)
+    records = []
+    if "launcher_sha256" in launch:
+        require(len(launch["launcher_sha256"]) == 4, "Expected four launch records")
+        for i, expected in enumerate(launch["launcher_sha256"]):
+            name = f"launch-rank{i}.json"
+            raw = checked(root, name).read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == expected, "Launcher digest mismatch")
+            meta = json.loads(raw)
+            require(meta["rank"] == i and meta["session"] == launch["session"]
+                    and meta["batch"] is launch["batch"] and meta["commit"] == commit
+                    and meta["weight_manifest_sha256"] == pin and meta["exit_code"] == 0,
+                    "Launcher metadata mismatch")
+            bound = {f"{kind}-rank{i}.json": sha(checked(root, f"{kind}-rank{i}.json"))
+                     for kind in ("result", "steps")}
+            require(meta["jobs"].get(launch["run_id"]) == bound, "Unbound rank artifacts")
+            records.append(name)
     a = read(root, "stage_a.json")
     c = read(root, "stage_c.json")
     require(re.fullmatch("[a-f0-9]{64}", a["prompt_sha256"]), "Prompt")
+    if "media_sha256" in a or "media_sha256" in rows[0]:
+        require(re.fullmatch("[a-f0-9]{64}", a.get("media_sha256", "")) and
+                a["media_sha256"] == rows[0].get("media_sha256"), "Media identity")
     lat = torch.load(checked(root, "latents_opt.pt"), map_location="cpu", weights_only=True)
     for key in ("video", "audio"):
         x = lat[key].contiguous()
@@ -198,6 +259,7 @@ def evidence(root, commit, pin, *, legacy=False):
         window = dict(child=bytes_hash(child), parent=bytes_hash(parent), start=w["start"], end=w["end"])
     files = ["launch.json", "stage_a.json", "stage_c.json", "latents_opt.pt", "output.rgb.npy",
              "output.pcm.npy", "output.aligned.npy", "output.mp4"]
+    files.extend(records)
     files.extend(f"{kind}-rank{i}.json" for kind in ("steps", "result") for i in range(4))
     return dict(schema="1.4.1" if legacy else "1.5-bt709", l0=launch, l1=rows,
                 l2=dict(shape=list(rgb.shape), frames=[bytes_hash(f) for f in rgb], window=window),

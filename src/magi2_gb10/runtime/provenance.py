@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -42,8 +43,7 @@ def verify_files(root, files, expected):
 
 def expected_files(root, rank):
     prefix = f"ep4_ready/rank{rank}/"
-    names = {"base/config.json", "base/model.safetensors.index.json", "text_encoder_tp4/model.safetensors",
-             "quant_46/dense_0_1_38_39_mxfp8.safetensors"}
+    names = {"base/config.json", "base/model.safetensors.index.json", "text_encoder_tp4/model.safetensors"}
     names.update(f"base/model-{i:05d}-of-00041.safetensors" for i in (1, 2, 3, 40, 41))
     for i in range(2, 38):
         for item in ("shared_dense_mxfp8", "split_linear_bf16", f"rank{rank}_moe_nvfp4"):
@@ -80,14 +80,38 @@ def load_inventory(root, rank, manifest=None, pin=None):
     if digest != pin:
         raise ValueError("Provide the independent --weight-sha256 of the trusted manifest")
     data = json.loads(content)
-    if data.get("schema") != 1 or set(data["ranks"]) != {"0", "1", "2", "3"}:
+    if type(data.get("schema")) is not int or data["schema"] != 1 or not isinstance(data.get("ranks"), dict) or set(data["ranks"]) != {"0", "1", "2", "3"}:
         raise ValueError("Invalid rank inventory")
     for i in range(4):
-        if set(data["ranks"][str(i)]) != expected_files(root, i):
-            raise ValueError(f"Incomplete manifest for rank {i}")
-    return digest, verify_files(root, data["ranks"][str(rank)], expected_files(root, rank))
+        entries = data["ranks"][str(i)]
+        required = expected_files(root, i)
+        old = f"ep4_ready/rank{i}/quant_46/dense_0_1_38_39_mxfp8.safetensors"
+        if (not isinstance(entries, dict) or set(entries) not in (required, required | {old})
+                or any(not isinstance(h, str) or not re.fullmatch("[0-9a-f]{64}", h) for h in entries.values())):
+            raise ValueError(f"Unexpected or incomplete manifest for rank {i}")
+    files = data["ranks"][str(rank)]
+    return digest, verify_files(root, files, set(files))
 
 
 def check_open(path, fd, inventory):
     if inventory is not None and inventory.get(Path(path).resolve()) != identity(os.fstat(fd)):
         raise ValueError(f"Shard changed after verification: {Path(path).name}")
+
+
+def media_identity(spec, *, dry=False):
+    """Hash the ordered roles and bytes read by rank zero, independent of mount points."""
+    def digest(value):
+        path = Path(value)
+        if dry and not path.exists():
+            return "unresolved"
+        with path.open("rb") as stream:
+            before = identity(os.fstat(stream.fileno()))
+            result = hashlib.file_digest(stream, "sha256").hexdigest()
+            with path.open("rb") as check:
+                if before != identity(os.fstat(stream.fileno())) or before != identity(os.fstat(check.fileno())):
+                    raise ValueError("Media changed while hashing")
+        return result
+
+    body = dict(anchor=digest(spec["image"]) if spec.get("image") else None,
+                references=[{k: digest(v) for k, v in group.items()} for group in spec["reference_groups"]])
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

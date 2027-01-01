@@ -24,4 +24,4 @@ extra+=(--run-dir "$MAGI2_RUN_DIR/$run_id")
 if [[ $dry_run == 1 ]]; then
     exec "$MAGI2_PYTHON" -B -m magi2_gb10.runtime.unified_resident "${extra[@]}" --dry-run
 fi
-exec bash "$MAGI2_REPO/scripts/run_node.sh" "$MAGI2_RANK" unified "${extra[@]}"
+exec "$MAGI2_PYTHON" -B -P -m magi2_gb10.runtime.collector launch "${extra[@]}"
