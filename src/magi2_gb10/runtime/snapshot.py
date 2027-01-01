@@ -33,7 +33,8 @@ class Snapshot:
             raise ValueError("Bad bounds")
         if a >= self.nv:
             return self.tail[a - self.nv : b - self.nv].float()
-        assert b <= self.nv
+        if not (b <= self.nv):
+            raise ValueError('snapshot: b <= self.nv')
         return self.quant[a:b].float().view(b - a, -1, self.tile).mul_(self.scale[a:b]).flatten(1)
 
 
@@ -52,7 +53,8 @@ def extrapolation(times, older, last, now, cap):
 
 def feedback(prev, used, current, times, idx, coef, *, anchored=True):
     """Integrate the secant's estimate for the missed velocity into the current Euler interval."""
-    assert 3 <= idx < len(times) - 1 and 0 <= coef <= 1
+    if not (3 <= idx < len(times) - 1 and 0 <= coef <= 1):
+        raise ValueError('snapshot: 3 <= idx < len(times) - 1 and 0 <= coef <= 1')
     a, b, c = [logsnr(float(times[i])) for i in (idx - 2, idx - 1, idx)]
     theta = (b - a) / (c - a)
     gain = coef * float(times[idx - 1] - times[idx]) / float(times[idx] - times[idx + 1])

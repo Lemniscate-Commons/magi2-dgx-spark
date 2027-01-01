@@ -21,7 +21,18 @@ export NCCL_NET=IB NCCL_NET_PLUGIN=none NCCL_ALGO=Ring NCCL_PROTO=Simple
 export NCCL_IB_ADDR_FAMILY=AF_INET NCCL_IB_ROCE_VERSION_NUM=2
 export NCCL_IB_SUBNET_AWARE_ROUTING=1 NCCL_IB_MERGE_NICS=1 NCCL_RUNTIME_CONNECT=1
 export NCCL_CUMEM_ENABLE=1 NCCL_CUMEM_HOST_ENABLE=0 NCCL_COLLNET_ENABLE=0 NCCL_NVLS_ENABLE=0
-export NCCL_DEBUG_FILE="$PWD/nccl-$job-%h-%p.log"
+log_dir="$MAGI2_RUN_DIR"
+if [[ $job == unified ]]; then
+    options=("$@")
+    for i in "${!options[@]}"; do
+        case "${options[i]}" in
+            --run-dir) log_dir="${options[i+1]}" ;;
+            --run-dir=*) log_dir="${options[i]#*=}" ;;
+        esac
+    done
+fi
+mkdir -p -- "$log_dir"
+export NCCL_DEBUG_FILE="$log_dir/nccl-$job-%h-%p.log"
 echo "allocator=$PYTORCH_ALLOC_CONF triton=$TRITON_CACHE_DIR cuda=$CUDA_CACHE_PATH NCCL=${MAGI2_NCCL_LIBRARY:-system}" >&2
 case "$job" in
     verify) exec "$py" "$MAGI2_REPO/tests/verify_layer02_sm121.py" "$@" ;;

@@ -10,7 +10,9 @@ weight reloads, lockstep UMA hygiene, and strict runtime acceptance checks.
 
 from __future__ import annotations
 
+from magi2_gb10.runtime.startup import policy, read_policy, transport
 import argparse
+from contextlib import contextmanager
 from collections import Counter
 from dataclasses import asdict
 import gc
@@ -64,6 +66,20 @@ def _verify_all(torch_mod, dist_mod, ok: bool, label: str, device) -> None:
     dist_mod.all_reduce(err, op=dist_mod.ReduceOp.MAX)
     if err.item():
         raise RuntimeError(label)
+
+
+@contextmanager
+def checked_local(torch, dist, device, label):
+    """Vote on noncollective decoder work before starting the next gather."""
+    try:
+        yield
+    except Exception as exc:
+        try:
+            _verify_all(torch, dist, False, label, device)
+        except RuntimeError as failed:
+            raise failed from exc
+        raise
+    _verify_all(torch, dist, True, label, device)
 
 
 def _fingerprint(net) -> tuple[tuple[int, int], ...]:
@@ -407,22 +423,28 @@ class ResidentRun:
         if len(set(peers)) != 1:
             raise RuntimeError(message)
 
+    def local(self, fn, label):
+        """Vote after rank-local work only. Do not wrap an unmatched collective."""
+        error = None
+        value = None
+        try:
+            value = fn()
+        except Exception as exc:
+            error = exc
+        try:
+            self.verify(error is None, label)
+        except RuntimeError as failed:
+            if error is not None:
+                raise failed from error
+            raise
+        return value
+
+    def save(self, path, data):
+        self.local(lambda: _save_json(path, data), "Receipt write failed: " + path.name)
+
     def primary(self, fn, label):
         """Propagate failures from non-collective rank-zero work before the next collective."""
-        err = None
-        result = None
-        if self.rank == 0:
-            try:
-                result = fn()
-            except Exception as exc:
-                err = exc
-        try:
-            self.verify(err is None, label)
-        except RuntimeError as failed:
-            if err is not None:
-                raise failed from err
-            raise
-        return result
+        return self.local(lambda: fn() if self.rank == 0 else None, label)
 
     def check_queue(self, jobs):
         opts = {k: v for k, v in vars(self.args).items() if k not in ("jobs", "config", "run_dir", "image")}
@@ -432,7 +454,7 @@ class ResidentRun:
         for name, req in jobs:
             fields = {k: v for k, v in req.items() if k not in ("config", "image", "reference_groups")}
             shape.append((name, fields, bool(req["image"]), [sorted(g) for g in req["reference_groups"]]))
-        signature = hashlib.sha256(json.dumps([opts, shape], sort_keys=True).encode()).hexdigest()
+        signature = hashlib.sha256(json.dumps([opts, shape, policy()], sort_keys=True).encode()).hexdigest()
         self.consensus(signature, "Request or execution policy differs across ranks")
 
         # Rank zero alone reads media. Resolve the manifest before the model load.
@@ -459,11 +481,15 @@ class ResidentRun:
             return prepared
 
         requests = self.primary(prepare, "Invalid rank-zero media")
-        self.verify(
-            not (self.root.exists() and any(self.root.iterdir())),
-            "Refusing to reuse a non-empty run directory",
-        )
-        self.root.mkdir(exist_ok=True, parents=True)
+        def open_run():
+            self.root.mkdir(exist_ok=True, parents=True)
+            import socket
+            current_log = os.getenv("NCCL_DEBUG_FILE", "").replace("%p", str(os.getpid())).replace(
+                "%h", socket.gethostname().split(".")[0]
+            )
+            if any(p != Path(current_log).absolute() for p in self.root.iterdir()):
+                raise RuntimeError("Refusing to reuse a non-empty run directory")
+        self.local(open_run, "Refusing to reuse a non-empty run directory")
         return requests
 
     def _collect(self):
@@ -538,19 +564,22 @@ class ResidentRun:
     def _phase(self, name, work):
         self.dist.barrier()
         trace = self.trace
-        trace.begin(name)
+        self.local(lambda: trace.begin(name), "Trace start failed")
         try:
             value = work()
             if self.args.profile in V13_PLUS and name in ("stage_a", "stage_b", "stage_c"):
                 self.primary(lambda: self.flush_artifacts(name), "Artifact fdatasync / fadvise failed")
             self.torch.cuda.synchronize()
             self.dist.barrier()
-        except Exception:
-            trace.end()
-            trace.data["failed_phase"] = trace.job
-            trace.flush()
+        except Exception as first:
+            try:
+                trace.end()
+                trace.data["failed_phase"] = trace.job
+                trace.flush()
+            except Exception as secondary:
+                first.add_note(f"Trace cleanup failed: {secondary!r}")
             raise
-        trace.end()
+        self.local(trace.end, "Trace end failed")
         self._collect()
         if self.args.profile in V13_PLUS and name in ("stage_a", "stage_b", "stage_c"):
             self.dist.barrier()
@@ -559,7 +588,7 @@ class ResidentRun:
         elif name == "stage_c":
             self._release("post_stage_c", "phase", self.d.usage()[0])
             self.dist.barrier()
-        trace.idle()
+        self.local(trace.idle, "Trace idle failed")
         if not self.args.allow_swap:
             self.verify(trace.job["hot_idle"]["pswpout"] == self.start_pages, "Host swap-out in " + name)
         if self.weights is not None:
@@ -591,7 +620,7 @@ class ResidentRun:
             **snap,
         )
         self.checkpoints.append(record)
-        _save_json(self.root / f"residency-rank{self.rank}.json", self.checkpoints)
+        self.save(self.root / f"residency-rank{self.rank}.json", self.checkpoints)
         self.verify(ok and growth == 0, "Resident tensors changed after " + label)
         if not self.args.allow_swap:
             self.verify(snap["pswpout"] == self.start_pages, "Host swap-out after " + label)
@@ -600,7 +629,7 @@ class ResidentRun:
     def load(self):
         d = self.d
         args = self.args
-        self.trace = d.Trace(self.rank, path=self.root / f"load-rank{self.rank}.json")
+        self.trace = self.local(lambda: d.Trace(self.rank, path=self.root / f"load-rank{self.rank}.json"), "Trace setup failed")
         self.start_pages = self.trace.data["initial"]["pswpout"]
         self.trace.data["versions"] = d.versions
         self.trace.data["allocator"] = os.environ.get("PYTORCH_ALLOC_CONF")
@@ -650,7 +679,7 @@ class ResidentRun:
         self.anchor = self.trace.job["hot_idle"]["allocated"]
         self.trace.data["io"] = d.stream_load.streamed
         self.trace.data["weight_and_scratch_bytes"] = sum(s for _, s in self.weights)
-        self.trace.flush()
+        self.local(self.trace.flush, "Trace write failed")
         self.checkpoint("post_load")
 
     def encode(self, req, spec, out):
@@ -757,7 +786,7 @@ class ResidentRun:
             mask_sha256=hashlib.sha256(plan.mandatory_mask.cpu().numpy().tobytes()).hexdigest(),
         )
         print("LAYOUT", json.dumps(layout), flush=True)
-        _save_json(out / f"geometry-rank{self.rank}.json", layout)
+        self.save(out / f"geometry-rank{self.rank}.json", layout)
         first = cond["first_frame"]
         if first is not None:
             first = first.to(self.device)
@@ -863,7 +892,7 @@ class ResidentRun:
                 reason,
                 flush=True,
             )
-            _save_json(out / f"steps-rank{self.rank}.json", records)
+            self.save(out / f"steps-rank{self.rank}.json", records)
             last = time.perf_counter()
             return pred
 
@@ -926,7 +955,7 @@ class ResidentRun:
             request=cond["request"],
             **components,
         )
-        _save_json(out / f"timings-rank{self.rank}.json", timings)
+        self.save(out / f"timings-rank{self.rank}.json", timings)
         if args.save_artifacts:
             lat_path = out / "latents_opt.pt"
             self.primary(lambda: t.save(lat, lat_path), "Failed saving latents")
@@ -1025,13 +1054,13 @@ class ResidentRun:
     def generate(self, name, spec, request):
         out = self.root / name if name else self.root
         if name:
-            out.mkdir()
+            self.local(out.mkdir, "Job directory creation failed")
         self.active_output = out
         self.events = []
         self.guard = []
         self.writes = []
         self._phase_files = {"stage_a": [], "stage_b": [], "stage_c": []}
-        self.trace = self.d.Trace(self.rank, path=out / f"uma-rank{self.rank}.json")
+        self.trace = self.local(lambda: self.d.Trace(self.rank, path=out / f"uma-rank{self.rank}.json"), "Trace setup failed")
         self.trace.data.update(case=name, policy=vars(self.args), versions=self.d.versions)
         print(
             "BEGIN_REQUEST",
@@ -1054,7 +1083,7 @@ class ResidentRun:
         self.checkpoint(name or "single")
         final = self.checkpoints[-1]
         self.trace.data.update(cleanups=self.events, final=final, load_count=self.load_count)
-        self.trace.flush()
+        self.local(self.trace.flush, "Trace write failed")
         warm = sum(z["wall_s"] for z in self.trace.data["jobs"])
         summary = dict(
             name=name,
@@ -1071,9 +1100,10 @@ class ResidentRun:
             pswpout_delta=final["pswpout"] - self.start_pages,
             resident_growth_bytes=final["resident_growth_bytes"],
             cleanups=self.events,
+            **self.local(transport, "NCCL transport check failed"),
             **{k: timings[k] for k in ("latents_sha256", "video_sha256", "audio_sha256")},
         )
-        _save_json(out / f"result-rank{self.rank}.json", summary)
+        self.save(out / f"result-rank{self.rank}.json", summary)
         print(
             "END_REQUEST",
             name,
@@ -1087,6 +1117,7 @@ class ResidentRun:
 
 
 def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
+    args.launch_policy = policy()._asdict()
     jobs = queue(args)
     root = Path(args.run_dir).expanduser().resolve()
     for _, spec in jobs:
@@ -1104,7 +1135,8 @@ def run_resident(args: argparse.Namespace, deps: dict | None = None) -> dict:
     torch.backends.cuda.matmul.allow_tf32 = False
     d["cx7_ring"].install(d["parallel"])
     if not dist.is_initialized():
-        dist.init_process_group(backend="nccl", device_id=torch.device("cuda:0"))
+        from datetime import timedelta
+        dist.init_process_group(backend="nccl", device_id=torch.device("cuda:0"), timeout=timedelta(minutes=10))
     try:
         with torch.no_grad():
             session = ResidentRun(args, d, root)

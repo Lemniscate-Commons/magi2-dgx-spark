@@ -88,7 +88,8 @@ def bmm_route(m, x, direct=True):
     n = m.num_experts
     lo = m.head_start * n if m.router.weight.shape[0] != h * n else 0
     weight = m.router.weight[lo : lo + h * n].view(h, n, 512)
-    assert weight.dtype == torch.float32 and m.top_k == 8 and not torch.backends.cuda.matmul.allow_tf32
+    if not (weight.dtype == torch.float32 and m.top_k == 8 and not torch.backends.cuda.matmul.allow_tf32):
+        raise ValueError('p0_route_fused: weight.dtype == torch.float32 and m.top_k == 8 and not torch.backends.cuda.matmul.allow_tf32')
     # Convert and transpose once without materializing an intermediate FP32 slab.
     inputs = (
         x.transpose(0, 1).to(dtype=torch.float32, memory_format=torch.contiguous_format)
@@ -147,10 +148,13 @@ def routing(
 ):
     """Reuse one group's weights for all microbatches. Bound the sorted output by block_s."""
     S, H, D = x.shape
-    assert H == 4 and D == 512 and x.dtype == torch.bfloat16 and m.num_experts == 256 and m.top_k == 8
-    assert S > 0 and x.stride(-1) == 1 and cap > 0
+    if not (H == 4 and D == 512 and x.dtype == torch.bfloat16 and m.num_experts == 256 and m.top_k == 8):
+        raise ValueError('p0_route_fused: H == 4 and D == 512 and x.dtype == torch.bfloat16 and m.num_experts == 256 and m.top_k == 8')
+    if not (S > 0 and x.stride(-1) == 1 and cap > 0):
+        raise ValueError('p0_route_fused: S > 0 and x.stride(-1) == 1 and cap > 0')
     block_s = block_s or min(S, 200000)
-    assert 0 < block_s <= 200000
+    if not (0 < block_s <= 200000):
+        raise ValueError('p0_route_fused: 0 < block_s <= 200000')
     if schedule not in ("initial", "k32", "k32wide"):
         raise ValueError("Bad tile schedule")
     fast = schedule != "initial"
@@ -251,7 +255,8 @@ def routing(
                     if mark:
                         mark("down")
                 lo = hi
-            assert lo == len(y)
+            if not (lo == len(y)):
+                raise ValueError('p0_route_fused: lo == len(y)')
             _gather[(len(block),)](y, inv[h], probs[h], result[base:, h], H)
             if mark:
                 mark("gather")

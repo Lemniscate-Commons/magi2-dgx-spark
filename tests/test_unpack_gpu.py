@@ -19,7 +19,8 @@ def main():
 
             ref = sm.unpack_batch(q, s, g)
             val = fast()
-            assert torch.equal(ref.view(torch.int16), val.view(torch.int16))
+            if not (torch.equal(ref.view(torch.int16), val.view(torch.int16))):
+                raise AssertionError('test_unpack_gpu: torch.equal(ref.view(torch.int16), val.view(torch.int16))')
             for fn in (lambda: sm.unpack_batch(q, s, g), fast):
                 torch.cuda.synchronize()
                 t = time.perf_counter()

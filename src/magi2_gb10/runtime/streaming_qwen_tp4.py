@@ -195,7 +195,8 @@ def encode_text_streaming_tp4(
     """
     if __version__ != "5.17.0":
         raise RuntimeError(f"Expected transformers==5.17.0, found {__version__}")
-    assert dist.is_initialized() and dist.get_world_size() == 4, "Requires active 4-rank process group"
+    if not (dist.is_initialized() and dist.get_world_size() == 4):
+        raise ValueError('Requires active 4-rank process group')
 
     t0 = time.perf_counter()
     tp4_dir = root / f"ep4_ready/rank{rank}/text_encoder_tp4"

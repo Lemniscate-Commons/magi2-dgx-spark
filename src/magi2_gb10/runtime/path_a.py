@@ -199,14 +199,16 @@ def _sparse(
 def pack(q, k, v, plan, qgroup=32, kgroup=64, seed=1, direct=True, fit=0):
     n = len(q)
     dev = q.device
-    assert n == plan.valid and n <= 2**18 and q.shape == (n, 16, 128) and k.shape == v.shape == (n, 2, 128)
-    assert all(
+    if not (n == plan.valid and n <= 2**18 and q.shape == (n, 16, 128) and k.shape == v.shape == (n, 2, 128)):
+        raise ValueError('path_a: n == plan.valid and n <= 2**18 and q.shape == (n, 16, 128) and k.shape == v.shape == (n, 2, 128)')
+    if not (all(
         t.stride(1) == 128
         and t.stride(2) == 1
         and t.dtype == torch.bfloat16
         and t.stride(0) * n + t.storage_offset() < 2**30
         for t in (q, k, v)
-    )
+    )):
+        raise ValueError('path_a: all( t.stride(1) == 128 and t.stride(2) == 1 and t.dtype == torch.bfloat16 and t.stride(0) * n + t.storage_offset() < 2**30 for t in (q, k, v) )')
     qm, kn = plan.nbM * 128, plan.nbN * 64
     km = k.mean(0, dtype=torch.float32).contiguous()
     mix, sign = divmod(abs(seed), 100)
@@ -236,7 +238,8 @@ def pack(q, k, v, plan, qgroup=32, kgroup=64, seed=1, direct=True, fit=0):
         (q, iq, qs, qbound, qgroup, qm, True),
         (k, ik, ks, kbound, kgroup, kn, False),
     ):
-        assert grp in (1, 8, 16, 32, 64)
+        if not (grp in (1, 8, 16, 32, 64)):
+            raise ValueError('path_a: grp in (1, 8, 16, 32, 64)')
         _prepare[(pad // 64, src.size(1))](
             src,
             km,
@@ -283,17 +286,17 @@ def path_a(
 ):
     m, nw, ns, swz, order, qg, kg, seed, mode, direct, *option = cfg
     fit = option[0] if option else 0
-    assert not fit % 10 or kg != 64
+    if not (not fit % 10 or kg != 64):
+        raise ValueError('path_a: not fit % 10 or kg != 64')
     n = len(q)
     nm = plan.nbM
     nk = plan.nbN
     sel = plan.k_sel
-    assert (
-        scale == 128**-0.5
+    if not (scale == 128**-0.5
         and idx.is_contiguous()
         and tuple(idx.shape) == (16, nm, sel)
-        and idx.dtype == torch.int32
-    )
+        and idx.dtype == torch.int32):
+        raise ValueError('path_a: scale == 128**-0.5 and idx.is_contiguous() and tuple(idx.shape) == (16, nm, sel) and idx.dtype == torch.int32')
     iq, ik, pv, qs, ks, delta, bound = pack(q, k, v, plan, qg, kg, seed, direct, fit)
     # Do not transfer any scalar to host in a layer. Reject an out-of-domain
     # step before the solver advances. margin: 2^76 * 2^18 * 2^16 < 2^111.
@@ -340,7 +343,8 @@ def path_a(
             part=16,
             config=cfg,
         )
-        assert max(info["bound"]) <= 76
+        if not (max(info["bound"]) <= 76):
+            raise ValueError('path_a: max(info["bound"]) <= 76')
     lo, hi = plan.at_start, plan.at_end
     if hi > lo:
         out[lo:hi] = dense_attention_with_sinks(q[lo:hi].contiguous(), k, v, sinks, scale)

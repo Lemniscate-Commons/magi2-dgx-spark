@@ -1,6 +1,7 @@
 """Strict safetensors streaming. Two event-fenced pinned slots, no weight mmap."""
 
 import json
+from magi2_gb10.runtime.startup import policy
 import os
 import struct
 from concurrent.futures import ThreadPoolExecutor
@@ -97,9 +98,10 @@ def stream(model, files, targets, device, skip, rank=None, dense=False, book=Non
     if book is not None:
         entries = list(book.slices(entries))
     stream = torch.cuda.Stream(device=device)
-    workers = int(os.environ.get("MAGI_IO_THREADS", "4"))
-    direct = os.environ.get("MAGI_IO_DIRECT", "1") == "1"
-    assert workers in (1, 2, 4, 8)
+    workers = policy().io_threads
+    direct = policy().io_direct
+    if not (workers in (1, 2, 4, 8)):
+        raise ValueError('stream_load: workers in (1, 2, 4, 8)')
 
     def pinned():
         raw = torch.empty(CHUNK + 2 * PAGE, dtype=torch.uint8, pin_memory=True)
@@ -187,7 +189,8 @@ def stream(model, files, targets, device, skip, rank=None, dense=False, book=Non
             future = reader.submit(submit, fd, off, n, i, use_direct)
             if pos == 0 and book is not None and key in book.loaded:
                 dest = book.loaded[key]
-                assert dest is t and dest.dtype == torch.uint8
+                if not (dest is t and dest.dtype == torch.uint8):
+                    raise ValueError('stream_load: dest is t and dest.dtype == torch.uint8')
                 stream.wait_stream(torch.cuda.current_stream())
             elif pos == 0:
                 path, attr = key.rsplit(".", 1)

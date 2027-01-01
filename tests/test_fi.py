@@ -44,7 +44,8 @@ def main():
         y = fast.grouped(x, ids, dest, ptr, module, 0)[dest.long()]
         c = t.nn.functional.cosine_similarity(y0.float().flatten(), y.float().flatten(), dim=0)
         print("vs reference", c.item(), flush=True)
-        assert c > 0.999
+        if not (c > 0.999):
+            raise AssertionError('test_fi: c > 0.999')
     print("PASS")
 
 

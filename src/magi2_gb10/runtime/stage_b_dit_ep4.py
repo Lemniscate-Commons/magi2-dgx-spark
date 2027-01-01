@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from magi2_gb10.runtime.startup import policy
 import os
 import re
 import time
@@ -95,7 +96,7 @@ def main():
     p.add_argument("--probe", action="store_true")
     p.add_argument("--capture-layer02", action="store_true")
     args = p.parse_args()
-    args.qk96 = os.getenv("MAGI_FUSE_QK", "1") == "1"
+    args.qk96 = policy().fuse_qk
     args.grouped_mm = "torch"
     if int(os.environ["WORLD_SIZE"]) != 4:
         raise ValueError("need EP4")
@@ -192,7 +193,8 @@ def run(args, ec, device, rank, net, profile, weights_allocated, load_s, initial
     first = cond["first_frame"]
     if first is not None:
         first = first.to(device)
-        assert first.shape == v[:, :1].shape
+        if not (first.shape == v[:, :1].shape):
+            raise ValueError('stage_b_dit_ep4: first.shape == v[:, :1].shape')
     print("geometry", seq.valid, seq.total, list(v.shape), list(a.shape), flush=True)
     torch.cuda.reset_peak_memory_stats()
     experts = [m for m in net.modules() if isinstance(m, sm.EP)]

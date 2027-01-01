@@ -101,7 +101,8 @@ def paired_layers(m, x, mode, chunk=16384):
         z = x[i : i + chunk]
         # The public linear path quantizes the shared input once, then applies both sets of columns.
         gu = sm121_mxfp8_linear(z, q, scales)
-        assert gu.is_contiguous() and gu.shape == (len(z), 8192)
+        if not (gu.is_contiguous() and gu.shape == (len(z), 8192)):
+            raise ValueError('pointwise: gu.is_contiguous() and gu.shape == (len(z), 8192)')
         hid = z.new_empty((2, len(z), 2048))
         _paired_act[(len(z) * 8,)](gu, hid, len(z), 512, 2048, num_warps=4)
         del gu

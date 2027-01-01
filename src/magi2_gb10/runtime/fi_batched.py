@@ -52,7 +52,8 @@ def mapping(ids, experts):
 def quant(x, ids, dest, ptr):
     n, k = x.shape
     e = len(ptr) - 1
-    assert x.is_contiguous() and k % 128 == 0
+    if not (x.is_contiguous() and k % 128 == 0):
+        raise ValueError('fi_batched: x.is_contiguous() and k % 128 == 0')
     g = torch.zeros(e, dtype=torch.float32, device=x.device)
     g.scatter_reduce_(0, ids, x.abs().amax(1).float(), "amax")
     g.div_(2688).clamp_min_(1.0e-12)

@@ -37,7 +37,8 @@ def main():
     actual = {}
     for file in sorted(set(idx.values())):
         f, _ = header(enc / file)
-        assert set(f) == {k for k, v in idx.items() if v == file}
+        if not (set(f) == {k for k, v in idx.items() if v == file}):
+            raise AssertionError('test_live_headers: set(f) == {k for k, v in idx.items() if v == file}')
         actual.update({k[6:]: [v["dtype"], v["shape"]] for k, v in f.items() if k.startswith("model.")})
     with torch.device("meta"):
         expected = schema(Qwen3_5Model(cfg).bfloat16())
@@ -69,9 +70,11 @@ def main():
         {k: list(t.shape) for k, t in ear.state_dict().items()}, {k: list(t.shape) for k, t in ear_h.items()}
     )
     stats, _ = header(ROOT / "base/audio_latent_stats.safetensors")
-    assert all(stats[k]["shape"] == [64] for k in ("mean", "std"))
+    if not (all(stats[k]["shape"] == [64] for k in ("mean", "std"))):
+        raise AssertionError('test_live_headers: all(stats[k]["shape"] == [64] for k in ("mean", "std"))')
     print("Stage C meta shapes TurboVAED", len(turbo_h), "EAR", len(ear_h), "audio stats OK")
-    assert not torch.cuda.is_initialized()
+    if not (not torch.cuda.is_initialized()):
+        raise AssertionError('test_live_headers: not torch.cuda.is_initialized()')
 
 
 if __name__ == "__main__":

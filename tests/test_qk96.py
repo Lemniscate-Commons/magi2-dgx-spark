@@ -41,10 +41,12 @@ def main():
         f = fast()
         match = (f == y).float().mean().item()
         print("QK", sz, "match", match, "max_abs", (y - f).abs().max().item())
-        assert match > 0.9999 and torch.equal(y[:, :, 18:], f[:, :, 18:])
+        if not (match > 0.9999 and torch.equal(y[:, :, 18:], f[:, :, 18:])):
+            raise AssertionError('test_qk96: match > 0.9999 and torch.equal(y[:, :, 18:], f[:, :, 18:])')
         x = raw[:, :8192].contiguous().view(n, 64, 128)
         g = torch.randn(n, 64, device=dev).sigmoid()
-        assert torch.equal(qk96.gate(x, g, ctx), (x[ctx.perm].float() * g[:, :, None]).bfloat16())
+        if not (torch.equal(qk96.gate(x, g, ctx), (x[ctx.perm].float() * g[:, :, None]).bfloat16())):
+            raise AssertionError('test_qk96: torch.equal(qk96.gate(x, g, ctx), (x[ctx.perm].float() * g[:, :, None]).bfloat16())')
         for fn in (reference, fast):
             a, b = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
             a.record()

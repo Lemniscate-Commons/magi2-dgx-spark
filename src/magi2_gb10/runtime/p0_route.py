@@ -89,7 +89,8 @@ def weight(mod, start, lut, out):
 
 def routing(m, x, lut, kind="torch", max_routes=32768):
     S, H, D = x.shape
-    assert H == 4 and D == 512 and m.top_k == 8 and m.num_experts == 256
+    if not (H == 4 and D == 512 and m.top_k == 8 and m.num_experts == 256):
+        raise ValueError('p0_route: H == 4 and D == 512 and m.top_k == 8 and m.num_experts == 256')
     scratch, gu, hid, rows, down = workspace(x.device)
     result = torch.empty_like(x, memory_format=torch.contiguous_format)
     for base in range(0, S, 65536):

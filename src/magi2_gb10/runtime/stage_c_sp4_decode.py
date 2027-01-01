@@ -302,7 +302,8 @@ def decode_video_sp4(
     (= 1 or 4 RGB frames) at a time directly to uint8 on CPU.
     Returns (frames [T_rgb + tail_dup, H_rgb, W_rgb, 3] uint8 on rank 0 else None, stats).
     """
-    assert dist.is_initialized() and dist.get_world_size() == 4
+    if not (dist.is_initialized() and dist.get_world_size() == 4):
+        raise ValueError('stage_c_sp4_decode: dist.is_initialized() and dist.get_world_size() == 4')
     t0 = time.perf_counter()
 
     # Broadcast latent shape from rank 0 and transfer [1, 48, T, H, W] to all 4 ranks (~16 MB)
@@ -314,10 +315,12 @@ def decode_video_sp4(
         raise ValueError("Bad decoder input")
     if rank != dist.get_rank():
         raise RuntimeError("Invalid decoder rank")
-    if rank == 0:
-        z = video_latent_cpu[None].to(device=device, dtype=torch.float32).contiguous()
-    else:
-        z = torch.empty((1, *shape), device=device, dtype=torch.float32)
+    from magi2_gb10.runtime.unified_resident import checked_local
+    with checked_local(torch, dist, device, "Stage C latent preparation failed"):
+        if rank == 0:
+            z = video_latent_cpu[None].to(device=device, dtype=torch.float32).contiguous()
+        else:
+            z = torch.empty((1, *shape), device=device, dtype=torch.float32)
     dist.broadcast(z, src=0)
     if not torch.isfinite(z).all():
         raise ValueError("Nonfinite input latents")
@@ -376,7 +379,8 @@ def decode_video_sp4(
     feat_cache = [None] * n_conv
 
     native = 1 + 4 * (T_lat - 1)
-    frames_out = np.empty((native + tail_dup, H_lat * 16, W_lat * 16, 3), np.uint8) if rank == 0 else None
+    with checked_local(torch, dist, device, "Stage C frame allocation failed"):
+        frames_out = np.empty((native + tail_dup, H_lat * 16, W_lat * 16, 3), np.uint8) if rank == 0 else None
     offset = 0
     flags = torch.empty(T_lat, device=device, dtype=torch.int32)
     for i in range(T_lat):
@@ -433,24 +437,27 @@ def decode_video_sp4(
         dist.all_gather(gather_list, send_buf)
         del send_buf
 
-        if rank == 0:
-            assert t_out == (1 if i == 0 else 4)
-            chunk = frames_out[offset : offset + t_out]
-            for r_i, (lo_i, hi_i, _, _) in enumerate(strips):
-                low, high = lo_i * UP_FACTOR_AFTER_U0, hi_i * UP_FACTOR_AFTER_U0
-                if px_dim == 1:
-                    chunk[:, low:high] = gather_list[r_i][:, : high - low].cpu().numpy()
-                else:
-                    chunk[:, :, low:high] = gather_list[r_i][:, :, : high - low].cpu().numpy()
-            offset += t_out
+        with checked_local(torch, dist, device, "Stage C strip assembly failed"):
+            if rank == 0:
+                if not (t_out == (1 if i == 0 else 4)):
+                    raise ValueError('stage_c_sp4_decode: t_out == (1 if i == 0 else 4)')
+                chunk = frames_out[offset : offset + t_out]
+                for r_i, (lo_i, hi_i, _, _) in enumerate(strips):
+                    low, high = lo_i * UP_FACTOR_AFTER_U0, hi_i * UP_FACTOR_AFTER_U0
+                    if px_dim == 1:
+                        chunk[:, low:high] = gather_list[r_i][:, : high - low].cpu().numpy()
+                    else:
+                        chunk[:, :, low:high] = gather_list[r_i][:, :, : high - low].cpu().numpy()
+                offset += t_out
         del gather_list, x_chunk
 
     dist.all_reduce(flags, op=dist.ReduceOp.MAX)
     if flags.amax().item():
         bad_idx = torch.nonzero(flags).flatten().tolist()
         raise ValueError(f"Nonfinite SP-4 VAE output at latent frames {bad_idx}")
-    if mixed and not (audit["conv_calls"] and audit["norm_calls"]):
-        raise RuntimeError("Missing convolution or normalization checks")
+    with checked_local(torch, dist, device, "Stage C precision audit failed"):
+        if mixed and not (audit["conv_calls"] and audit["norm_calls"]):
+            raise RuntimeError("Missing convolution or normalization checks")
     torch.cuda.synchronize()
     t_decoded = time.perf_counter()
 
@@ -461,19 +468,20 @@ def decode_video_sp4(
     gc.collect()
     dist.barrier()
 
-    if rank == 0:
-        if offset != native:
-            raise ValueError("Wrong number of stitched frames")
-        if tail_dup:
-            frames_out[native:] = frames_out[native - 1]
+    with checked_local(torch, dist, device, "Stage C final assembly failed"):
+        if rank == 0:
+            if offset != native:
+                raise ValueError("Wrong number of stitched frames")
+            if tail_dup:
+                frames_out[native:] = frames_out[native - 1]
 
-    if rank == 0 and frames_out.shape != (
-        1 + (T_lat - 1) * 4 + tail_dup,
-        H_lat * 16,
-        W_lat * 16,
-        3,
-    ):
-        raise RuntimeError("Invalid assembled shape")
+        if rank == 0 and frames_out.shape != (
+            1 + (T_lat - 1) * 4 + tail_dup,
+            H_lat * 16,
+            W_lat * 16,
+            3,
+        ):
+            raise RuntimeError("Invalid assembled shape")
     stats = {
         "decoder": "wan_sp4",
         "dtype": "bf16_conv_fp32_norm" if mixed else "torch.float32",

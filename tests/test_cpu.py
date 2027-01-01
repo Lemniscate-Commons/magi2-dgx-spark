@@ -20,12 +20,15 @@ def test_probe_contract():
     from types import SimpleNamespace
 
     def quant(a, factor, **kw):
-        assert len(a) % 4 == 0 and factor.item() == 2688
+        if not (len(a) % 4 == 0 and factor.item() == 2688):
+            raise AssertionError('test_cpu: len(a) % 4 == 0 and factor.item() == 2688')
         return a, torch.full((128, 8), 448.0, dtype=torch.float32)
 
     def gemm(a, b, sa, sb, offset, alpha, **kw):
-        assert offset.dtype == torch.int32 and offset.tolist() == [0, 4, 12]
-        assert sa.shape == (256, 8) and sb.dtype == torch.uint8
+        if not (offset.dtype == torch.int32 and offset.tolist() == [0, 4, 12]):
+            raise AssertionError('test_cpu: offset.dtype == torch.int32 and offset.tolist() == [0, 4, 12]')
+        if not (sa.shape == (256, 8) and sb.dtype == torch.uint8):
+            raise AssertionError('test_cpu: sa.shape == (256, 8) and sb.dtype == torch.uint8')
         torch.testing.assert_close(alpha, torch.tensor([2.0, 0.5]) / 2688)
         outputs = []
         for i, x in enumerate(a.split([4, 8])):
@@ -40,7 +43,8 @@ def test_probe_contract():
         "flashinfer.gemm": SimpleNamespace(group_gemm_nvfp4_nt_groupwise=gemm),
     }
     with patch.dict(sys.modules, mods):
-        assert fi.probe("cpu") is True
+        if not (fi.probe("cpu") is True):
+            raise AssertionError('test_cpu: fi.probe("cpu") is True')
     print("PASS simulated even-low ABI, asymmetric probe, alpha, offsets and padding")
 
 
@@ -48,18 +52,24 @@ def test_meta():
     cfg, index, h, head, n = spec()
     for rank in range(4):
         a = build(cfg, rank)
-        assert all(t.is_meta for t in a.parameters())
-        assert sum(t.nbytes for t in a.parameters()) == 13050605624 and n == 13050619064
-        assert {k: list(t.shape) for k, t in a.state_dict().items()} == {k: d["shape"] for k, d in h.items()}
+        if not (all(t.is_meta for t in a.parameters())):
+            raise AssertionError('test_cpu: all(t.is_meta for t in a.parameters())')
+        if not (sum(t.nbytes for t in a.parameters()) == 13050605624 and n == 13050619064):
+            raise AssertionError('test_cpu: sum(t.nbytes for t in a.parameters()) == 13050605624 and n == 13050619064')
+        if not ({k: list(t.shape) for k, t in a.state_dict().items()} == {k: d["shape"] for k, d in h.items()}):
+            raise AssertionError('test_cpu: {k: list(t.shape) for k, t in a.state_dict().items()} == {k: d["shape"] for k, d in h.items()}')
         print(rank, "Qwen", len(h), n, "file", len(head) + n)
         for fmt, expected in [("bf16", 91632567808), ("mxfp8", 89877251584)]:
             b = sm.build(rank, fmt, kv=rank % 2)
             weights = b.state_dict()
             total = sum(t.nbytes for t in weights.values())
             print(rank, "DiT", fmt, "856 source keys", len(weights), "packed tensors", total, flush=True)
-            assert total == expected and all(t.is_meta for t in weights.values())
-            assert isinstance(b.block.layers[2].mlp.split_linear, sm.MX) == (fmt == "mxfp8")
-            assert b.block.layers[2].mlp.moe_mlp.head_start == 4 * rank
+            if not (total == expected and all(t.is_meta for t in weights.values())):
+                raise AssertionError('test_cpu: total == expected and all(t.is_meta for t in weights.values())')
+            if not (isinstance(b.block.layers[2].mlp.split_linear, sm.MX) == (fmt == "mxfp8")):
+                raise AssertionError('test_cpu: isinstance(b.block.layers[2].mlp.split_linear, sm.MX) == (fmt == "mxfp8")')
+            if not (b.block.layers[2].mlp.moe_mlp.head_start == 4 * rank):
+                raise AssertionError('test_cpu: b.block.layers[2].mlp.moe_mlp.head_start == 4 * rank')
 
 
 @torch.no_grad()
@@ -67,16 +77,22 @@ def test_math():
     torch.manual_seed(317)
     x = torch.tensor([-14.0, -2.0, 0.0, 3.0, 10.0])
     y = torch.flip(x, [0])
-    assert torch.equal(v.swiglu7_pair(x, y), m.swiglu7(torch.cat([x, y])))
-    assert v.swiglu7_pair(x, y)[0] != v.swiglu7_pair(x.clamp(min=-7), y)[0]
+    if not (torch.equal(v.swiglu7_pair(x, y), m.swiglu7(torch.cat([x, y])))):
+        raise AssertionError('test_cpu: torch.equal(v.swiglu7_pair(x, y), m.swiglu7(torch.cat([x, y])))')
+    if not (v.swiglu7_pair(x, y)[0] != v.swiglu7_pair(x.clamp(min=-7), y)[0]):
+        raise AssertionError('test_cpu: v.swiglu7_pair(x, y)[0] != v.swiglu7_pair(x.clamp(min=-7), y)[0]')
     for empty in [True, False]:
         rope, p, inv, s = v.geometry("cpu", empty)
-        assert torch.isfinite(rope).all() and rope.shape == (512, 96) and sum(s) == 512
-        assert sum(s[1::3]) == (0 if empty else 64)
-        assert torch.equal(p[inv], torch.arange(512)) and not torch.equal(p, inv)
+        if not (torch.isfinite(rope).all() and rope.shape == (512, 96) and sum(s) == 512):
+            raise AssertionError('test_cpu: torch.isfinite(rope).all() and rope.shape == (512, 96) and sum(s) == 512')
+        if not (sum(s[1::3]) == (0 if empty else 64)):
+            raise AssertionError('test_cpu: sum(s[1::3]) == (0 if empty else 64)')
+        if not (torch.equal(p[inv], torch.arange(512)) and not torch.equal(p, inv)):
+            raise AssertionError('test_cpu: torch.equal(p[inv], torch.arange(512)) and not torch.equal(p, inv)')
         q = torch.randn(512, 2, 128)
         out = v.apply_rope(q, rope)
-        assert torch.equal(out[..., 96:], q[..., 96:].bfloat16())
+        if not (torch.equal(out[..., 96:], q[..., 96:].bfloat16())):
+            raise AssertionError('test_cpu: torch.equal(out[..., 96:], q[..., 96:].bfloat16())')
     a, b, c, d = torch.randn(47, 4, 13), torch.randn(47, 13), torch.randn(47, 4), torch.randn(47, 4, 4)
     torch.testing.assert_close(sm.chunk_post(a, b, c, d, 7), sm.POST(a, b, c, d))
     hc = m.HyperConnection(4, 8, 3)
@@ -103,7 +119,8 @@ def test_math():
     for n in [1, 4, 7, 129]:
         z = torch.randn(n, 3)
         zz, valid = fi.pad4(z)
-        assert not len(zz) % 4 and torch.equal(zz[:valid], z) and not zz[valid:].any()
+        if not (not len(zz) % 4 and torch.equal(zz[:valid], z) and not zz[valid:].any()):
+            raise AssertionError('test_cpu: not len(zz) % 4 and torch.equal(zz[:valid], z) and not zz[valid:].any()')
     codes = torch.arange(256, dtype=torch.uint8)
     q = torch.randint(0, 256, (4, 256, 128), dtype=torch.uint8)
     scales = torch.rand(4, 256, 16).to(torch.float8_e4m3fn)
@@ -117,8 +134,10 @@ def test_math():
         xs = [torch.randn(i + 1, 256).bfloat16() for i in indices]
         actual = packed.apply_many(xs, indices, None)
         torch.testing.assert_close(actual, [x @ expected[i].T for x, i in zip(xs, indices)], atol=0, rtol=0)
-    assert torch.equal(fi.swap_nibbles(fi.swap_nibbles(codes)), codes)
-    assert v.byte_errors(codes, codes ^ 1) == 256
+    if not (torch.equal(fi.swap_nibbles(fi.swap_nibbles(codes)), codes)):
+        raise AssertionError('test_cpu: torch.equal(fi.swap_nibbles(fi.swap_nibbles(codes)), codes)')
+    if not (v.byte_errors(codes, codes ^ 1) == 256):
+        raise AssertionError('test_cpu: v.byte_errors(codes, codes ^ 1) == 256')
     with tempfile.NamedTemporaryFile() as f:
         import struct
 
@@ -139,8 +158,10 @@ def test_math():
 
 
 if __name__ == "__main__":
-    assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+    if not (os.environ["CUDA_VISIBLE_DEVICES"] == ""):
+        raise AssertionError('test_cpu: os.environ["CUDA_VISIBLE_DEVICES"] == ""')
     test_meta()
     test_math()
     test_probe_contract()
-    assert not torch.cuda.is_initialized()
+    if not (not torch.cuda.is_initialized()):
+        raise AssertionError('test_cpu: not torch.cuda.is_initialized()')

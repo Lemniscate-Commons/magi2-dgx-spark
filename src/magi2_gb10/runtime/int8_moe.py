@@ -14,7 +14,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from magi2_gb10.runtime import p0_route_fused as ref
-from magi2_gb10.runtime.job_spec import MAX_INT8_MOE_TOKENS, validate_int8_moe_tokens
+from magi2_gb10.runtime.job_spec import MAX_INT8_MOE_TOKENS, validate_int8_moe_tokens, validate_recipe
 from magi2_gb10.runtime.p0_route import _gather
 from magi2_gb10.runtime.router_ieee import finish, fma
 
@@ -89,7 +89,10 @@ def encode(data, mode: str, storage, global_scale=None):
     rows = max(1, 1024 // b)
     if data.numel() % (rows * b):
         rows = 1
-    if not (data.is_contiguous() and data.numel() % b == 0 and codes.numel() >= data.numel()):
+    if not (data.is_contiguous() and data.numel() % b == 0 and codes.numel() >= data.numel()
+            and scales.numel() >= data.numel() // b and codes.is_contiguous() and scales.is_contiguous()
+            and data.device == codes.device == scales.device and scales.dtype == t.float32
+            and codes.dtype == t.int8 and data.dtype == t.bfloat16):
         raise ValueError("Invalid input buffer layout for INT8 activation quantization")
     _quant[(data.numel() // (rows * b),)](
         data,
@@ -304,6 +307,10 @@ def unpack8(weights, offset: int, buf, scratch, lut, mode: str):
     w = weights.nvfp4_weight[sl]
     codes, scales = scratch
     b = bs(mode, w.shape[2] * 2)
+    if not (w.shape[0] == 8 and w.is_contiguous() and codes.is_contiguous() and scales.is_contiguous()
+            and codes.numel() >= 2 * w.numel() and scales.numel() >= 2 * w.numel() // b
+            and codes.dtype == t.int8 and scales.dtype == t.float32 and w.device == codes.device == scales.device):
+        raise ValueError("Invalid INT8 weight scratch buffers")
     tile = max(1024, b)
     _direct_decode[(2 * w.numel() // tile,)](
         w,
@@ -323,7 +330,10 @@ def unpack8(weights, offset: int, buf, scratch, lut, mode: str):
 
 
 def fused(m, x, lut, recipe=DEFAULT_RECIPE, native: bool = True, pr=None, asm=None, config=DEFAULT_CONFIG):
+    validate_recipe(recipe)
     S, H, D = x.shape
+    if x.dtype != t.bfloat16 or not native:
+        raise ValueError("Native INT8 MoE requires BF16 input")
     if not (x.is_contiguous() and H == 4 and D == 512):
         raise ValueError(
             f"Unsupported EP4 activation layout for INT8 MoE: shape={tuple(x.shape)}, contiguous={x.is_contiguous()}"

@@ -23,7 +23,8 @@ def _unpack(Q, S, G, LUT, Y, N: tl.constexpr, K2: tl.constexpr, B: tl.constexpr)
 
 def unpack(q, s, g, lut, out=None):
     batch, n, k2 = q.shape
-    assert all(t.is_contiguous() for t in (q, s, g, lut)) and n % 128 == 0 and k2 % 32 == 0
+    if not (all(t.is_contiguous() for t in (q, s, g, lut)) and n % 128 == 0 and k2 % 32 == 0):
+        raise ValueError('unpack_sm121: all(t.is_contiguous() for t in (q, s, g, lut)) and n % 128 == 0 and k2 % 32 == 0')
     if out is None:
         out = torch.empty(batch, n, k2 * 2, device=q.device, dtype=torch.bfloat16)
     _unpack[(q.numel() // 512,)](q, s, g, lut, out, n, k2, 512)

@@ -383,7 +383,8 @@ def build(
         m.fused = fused
         m.indirect = indirect
         if local_router:
-            assert m.local_heads == 4 and m.head_start == rank * 4
+            if not (m.local_heads == 4 and m.head_start == rank * 4):
+                raise ValueError('sm121_magi2_modules: m.local_heads == 4 and m.head_start == rank * 4')
             count = m.local_heads * m.num_experts
             m.router.weight = nn.Parameter(m.router.weight[:count], requires_grad=False)
             m.router.expert_bias = m.router.expert_bias[:count]

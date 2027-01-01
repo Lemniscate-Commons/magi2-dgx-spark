@@ -112,17 +112,17 @@ def worker(rank, path):
                 patch.object(text_encoder, "FEATURE_LAYER", 1),
             ):
                 result = enc.encode("test", [])
-                assert result.shape == (13, 64) and result.dtype == torch.bfloat16
+                if not (result.shape == (13, 64) and result.dtype == torch.bfloat16):
+                    raise AssertionError('test_tp: result.shape == (13, 64) and result.dtype == torch.bfloat16')
                 if rank == 0:
                     enc.model = official
                     single = enc.encode("test", [])
                     print("BF16 suffix TP vs HF max abs", float((single - result).abs().max()))
-                    assert (
-                        torch.nn.functional.cosine_similarity(
+                    if not (torch.nn.functional.cosine_similarity(
                             single.float().flatten(), result.float().flatten(), 0
                         )
-                        > 0.999
-                    )
+                        > 0.999):
+                        raise AssertionError('test_tp: torch.nn.functional.cosine_similarity( single.float().flatten(), result.float().flatten(), 0 ) > 0.999')
             got = forward()
             errors = []
             for a, b in zip(ref, got):

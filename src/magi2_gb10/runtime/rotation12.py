@@ -52,7 +52,8 @@ def rotate(q, k):
     a = t.empty(q.shape, dtype=t.float16, device=q.device)
     b = t.empty(k.shape, dtype=t.float16, device=k.device)
     for src, dst, sub in [(q, a, False), (k, b, True)]:
-        assert src.stride(-1) == 1 and src.stride(-2) == 128
+        if not (src.stride(-1) == 1 and src.stride(-2) == 128):
+            raise ValueError('rotation12: src.stride(-1) == 1 and src.stride(-2) == 128')
         _rotate[(triton.cdiv(len(src), 64), src.size(1))](
             src,
             r,
@@ -107,13 +108,12 @@ def dense(q, k, v, s, lo, hi, padded=False):
     )
     del a, b
     n = len(q)
-    assert (
-        y.is_contiguous()
+    if not (y.is_contiguous()
         and tuple(y.shape) == (1, n, 16, 128)
         and y.dtype == t.float16
         and l.shape == (1, 16, n)
-        and l.stride(-1) == 1
-    )
+        and l.stride(-1) == 1):
+        raise ValueError('rotation12: y.is_contiguous() and tuple(y.shape) == (1, n, 16, 128) and y.dtype == t.float16 and l.shape == (1, 16, n) and l.stride(-1) == 1')
     _restore[(triton.cdiv(n, 16), 16)](q, km, l, q.stride(0), n, l.stride(1), sc, 16, num_warps=4)
     out = output(q, padded)
     _post[(triton.cdiv(n, 16), 16)](y, l, s, out, n, l.stride(1), 16, 16, num_warps=4)
@@ -128,7 +128,8 @@ def dense_bf_padded(q, k, v, s, scale):
     y, l, *_ = t.ops.aten._flash_attention_forward.default(
         q[None], k[None], v[None], None, None, n, len(k), 0.0, False, False, scale=scale
     )
-    assert y.is_contiguous() and l.stride(-1) == 1 and y.dtype == t.bfloat16
+    if not (y.is_contiguous() and l.stride(-1) == 1 and y.dtype == t.bfloat16):
+        raise ValueError('rotation12: y.is_contiguous() and l.stride(-1) == 1 and y.dtype == t.bfloat16')
     dst = output(q, True)
     _post[(triton.cdiv(n, 16), 16)](y, l, s, dst, n, l.stride(1), 16, 16, num_warps=4)
     return dst

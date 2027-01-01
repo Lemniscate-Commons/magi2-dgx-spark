@@ -340,3 +340,8 @@ def lockstep_cleanup_reason(step, count, min_available_kib, min_free_kib, max_sl
     if min_free_kib is not None and min_free_kib < 8 * 2**20 and max_slack_bytes > 2 * 2**30:
         return "global_low_memfree"
     return None
+
+
+def validate_recipe(recipe):
+    if tuple(recipe) != ("irow", "irow", "i64", "i64"):
+        raise ValueError(f"Unvalidated INT8 scale layout: {recipe}")

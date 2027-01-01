@@ -36,7 +36,8 @@ def test(rank):
         return_attn_probs=True,
     )
     print("GQA", y.shape, l.shape, cos(y, y0), (l - l0).abs().max().item())
-    assert cos(y, y0) > 0.99999 and t.allclose(l, l0, atol=1.0e-4)
+    if not (cos(y, y0) > 0.99999 and t.allclose(l, l0, atol=1.0e-4)):
+        raise AssertionError('test_p0: cos(y, y0) > 0.99999 and t.allclose(l, l0, atol=1.0e-4)')
     root = MODEL / f"ep4_ready/rank{rank}"
     net = sm.build(rank, config=root / "base/config.json")
     folder = root / "quant_46/layer_02"
@@ -64,9 +65,11 @@ def test(rank):
     ref = hc.post(s, orig, post, res)
     kp._mix[(len(s), 12)](s, p, r, new, 6144, True, 512)
     print("mHC pre/post", cos(orig, new), cos(s, ref))
-    assert min(cos(orig, new), cos(s, ref)) > 0.9999
+    if not (min(cos(orig, new), cos(s, ref)) > 0.9999):
+        raise AssertionError('test_p0: min(cos(orig, new), cos(s, ref)) > 0.9999')
     gu = t.randn(257, 4096, device=dev, dtype=t.bfloat16) * 9
-    assert cos(kp.sw(gu), sm.mag.swiglu7(gu).bfloat16()) > 0.99999
+    if not (cos(kp.sw(gu), sm.mag.swiglu7(gu).bfloat16()) > 0.99999):
+        raise AssertionError('test_p0: cos(kp.sw(gu), sm.mag.swiglu7(gu).bfloat16()) > 0.99999')
     m = layer.mlp.moe_mlp
     x = t.randn(4097, 4, 512, device=dev, dtype=t.bfloat16)
     suffix = ""
@@ -95,7 +98,8 @@ def test(rank):
         report["results"][kind] = dict(ms=ms, cos=c, route_match=exact)
         print(kind, report["results"][kind])
         Path(f"parity{rank}{suffix}.json").write_text(json.dumps(report, indent=2))
-        assert c > 0.9999 and exact
+        if not (c > 0.9999 and exact):
+            raise AssertionError('test_p0: c > 0.9999 and exact')
     if suffix:
         import statistics
 

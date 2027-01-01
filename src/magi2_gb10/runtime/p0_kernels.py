@@ -8,7 +8,7 @@ The optional MagCache policy must be calibrated on an uncached run.
 
 from __future__ import annotations
 
-import os
+from magi2_gb10.runtime.startup import policy
 from typing import Optional
 
 from magi2_gb10.runtime import sparse_attn_sm121 as sparse
@@ -30,7 +30,8 @@ def _sw(X, Y, N: tl.constexpr, B: tl.constexpr):
 
 def sw(x, out=None):
     n = x.shape[1] // 2
-    assert x.is_contiguous() and n % 512 == 0
+    if not (x.is_contiguous() and n % 512 == 0):
+        raise ValueError('p0_kernels: x.is_contiguous() and n % 512 == 0')
     if out is None:
         out = x.new_empty((len(x), n))
     _sw[(out.numel() // 512,)](x, out, n, 512)
@@ -310,12 +311,14 @@ def pre(self, s, ctx):
 
 
 def post_and_pre(s, p_prev, r_prev, out_prev, next_hc, ctx):
-    assert out_prev.is_contiguous()
+    if not (out_prev.is_contiguous()):
+        raise ValueError('p0_kernels: out_prev.is_contiguous()')
     return _run_mhc_proj(s, next_hc, ctx, do_post=True, p_prev=p_prev, r_prev=r_prev, out_prev=out_prev)
 
 
 def post_mix(s, p, r, out):
-    assert out.is_contiguous()
+    if not (out.is_contiguous()):
+        raise ValueError('p0_kernels: out.is_contiguous()')
     _mix[(len(s), s.size(2) // 512)](s, p, r, out, s.size(2), True, 512)
 
 
@@ -569,7 +572,7 @@ def attention(self, x, rope, ctx):
     if plan is not None:
         plan.layer_index = self.layer_index
     kind = "dense_bf16" if plan is None else plan.kind()
-    fused = os.getenv("MAGI_FUSE_QK", "1") == "1"
+    fused = policy().fuse_qk
     if (
         kind == "dense_bf16"
         and fused

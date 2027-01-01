@@ -361,7 +361,8 @@ def sparse_attention_with_sinks(
 def bf16_bsa(q, k, v, sinks, plan, scale, idx):
     S, H, D = q.shape
     G = k.shape[1]
-    assert idx.shape == (H, plan.nbM, plan.k_sel)  # [H, nbM, k_sel]
+    if not (idx.shape == (H, plan.nbM, plan.k_sel)):
+        raise ValueError('sparse_attn_sm121: idx.shape == (H, plan.nbM, plan.k_sel)')
     cnt = plan.cnt_1d.unsqueeze(0).expand(H, -1).contiguous()  # [H, nbM]
 
     # Only K, V (2 heads, ~57 MB each) need 0..63 tail zero-padding for branchless interior loads; Q is zero-copy!

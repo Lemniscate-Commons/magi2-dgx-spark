@@ -100,7 +100,8 @@ class FlatShards:
                 yield path, key, t, lo, hi
                 continue
             group, off, size, _, _ = self.spec[key]
-            assert hi - lo == t.nbytes == size
+            if not (hi - lo == t.nbytes == size):
+                raise ValueError('flat_shards: hi - lo == t.nbytes == size')
             origin, unit = self.layout[group]
             start = unit * self.rank
             a, b = max(start, off), min(start + unit, off + size)
@@ -123,7 +124,8 @@ class FlatShards:
             path, attr = key.rsplit(".", 1)
             parent = net.get_submodule(path)
             view = self.scratch.narrow(0, off, n).view(dtype).view(shape)
-            assert view.is_contiguous() and view.data_ptr() % 16 == 0
+            if not (view.is_contiguous() and view.data_ptr() % 16 == 0):
+                raise ValueError('flat_shards: view.is_contiguous() and view.data_ptr() % 16 == 0')
             if attr in parent._parameters:
                 view = torch.nn.Parameter(view, requires_grad=False)
             elif attr not in parent._buffers:

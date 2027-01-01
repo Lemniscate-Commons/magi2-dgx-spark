@@ -25,7 +25,7 @@ def sample():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rank", type=int, choices=range(4))
-    parser.add_argument("job", choices=("encode", "dit", "decode", "bench", "verify"))
+    parser.add_argument("job", choices=("encode", "dit", "decode", "bench", "verify", "unified"))
     parser.add_argument("limit", type=int, help="timeout in seconds")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -33,7 +33,12 @@ def main():
         parser.error("timeout must be positive")
     base = Path(f"{args.job}-rank{args.rank}")
     pattern = f"nccl-{args.job}-*.log"
-    old = set(Path.cwd().glob(pattern))
+    log_dir = Path(os.environ["MAGI2_RUN_DIR"])
+    if args.job == "unified":
+        opts = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        opts.add_argument("--run-dir", type=Path, required=True)
+        log_dir = opts.parse_known_args(args.args)[0].run_dir
+    old = set(log_dir.glob(pattern))
     start = time.monotonic()
     initial, before = sample()
     low = initial.copy()
@@ -57,7 +62,7 @@ def main():
                 time.sleep(0.2)
     final, after = sample()
     delta = {k: (after[k] - v) * os.sysconf("SC_PAGE_SIZE") for k, v in before.items()}
-    logs = sorted(set(Path.cwd().glob(pattern)) - old)
+    logs = sorted(set(log_dir.glob(pattern)) - old)
     contents = "".join(p.read_text(errors="replace") for p in logs)
     data = dict(
         start_kib=initial,

@@ -79,6 +79,8 @@ def layer2(rank, dev, root=MODEL):
             weight=f.get_tensor(keys + "weight").to(dev),
             expert_bias=f.get_tensor(keys + "expert_bias").to(dev),
         )
-    assert t.equal(m.router.weight, ref.router.weight.chunk(4)[rank])
-    assert t.equal(m.router.expert_bias, ref.router.expert_bias.chunk(4)[rank])
+    if not (t.equal(m.router.weight, ref.router.weight.chunk(4)[rank])):
+        raise ValueError('layer_utils: t.equal(m.router.weight, ref.router.weight.chunk(4)[rank])')
+    if not (t.equal(m.router.expert_bias, ref.router.expert_bias.chunk(4)[rank])):
+        raise ValueError('layer_utils: t.equal(m.router.expert_bias, ref.router.expert_bias.chunk(4)[rank])')
     return net.block.layers[2], m, ref

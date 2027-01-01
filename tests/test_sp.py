@@ -12,7 +12,8 @@ from inference.model import magi2 as mag
 
 
 def small_flash(q, k, v, softmax_scale, return_attn_probs):
-    assert return_attn_probs and max(q.size(1), k.size(1)) < 128
+    if not (return_attn_probs and max(q.size(1), k.size(1)) < 128):
+        raise AssertionError('test_sp: return_attn_probs and max(q.size(1), k.size(1)) < 128')
     q, k, v = (t.transpose(1, 2).float() for t in (q, k, v))
     rep = q.size(1) // k.size(1)
     logits = q @ k.repeat_interleave(rep, 1).transpose(-2, -1) * softmax_scale

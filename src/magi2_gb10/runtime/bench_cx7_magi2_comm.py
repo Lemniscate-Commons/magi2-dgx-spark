@@ -79,8 +79,10 @@ def main():
         probe = torch.arange(4 * 128 * 16, device=dev).reshape(128, 4, 16) + r * 100000
         heads = parallel.seq_to_head(probe)
         for src, part in enumerate(heads.chunk(4)):
-            assert torch.equal(part, probe[:, r : r + 1] + (src - r) * 100000)
-        assert torch.equal(parallel.head_to_seq(heads), probe)
+            if not (torch.equal(part, probe[:, r : r + 1] + (src - r) * 100000)):
+                raise ValueError('bench_cx7_magi2_comm: torch.equal(part, probe[:, r : r + 1] + (src - r) * 100000)')
+        if not (torch.equal(parallel.head_to_seq(heads), probe)):
+            raise ValueError('bench_cx7_magi2_comm: torch.equal(parallel.head_to_seq(heads), probe)')
 
         from types import SimpleNamespace
         from magi2_gb10.runtime import sm121_magi2_modules as sm
