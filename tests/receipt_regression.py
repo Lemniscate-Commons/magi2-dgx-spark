@@ -1,0 +1,139 @@
+"""Generate a small real H.264/AAC container and attack the receipt and its dependencies."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import shutil
+import imageio_ffmpeg
+import numpy as np
+import torch
+
+from magi2_gb10.runtime.delivery import bytes_hash, mux_verified
+from magi2_gb10.runtime.issuer import issue
+from magi2_gb10.runtime.receipt import verify, checked, check_levels, check_window, validate_pts
+
+COMMIT = "a" * 40
+PIN = "b" * 64
+
+
+def write(path, data):
+    path.write_text(json.dumps(data))
+
+
+class Negative(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.src = base = Path(cls.tmp.name)
+        frames = np.zeros((41, 16, 16, 3), np.uint8)
+        pcm = np.zeros((41 * 3528, 2), np.float32)
+        pcm[:] = (.1 * np.sin(np.arange(len(pcm)) * .1))[:, None]
+        for key, data in (("rgb", frames), ("pcm", pcm), ("aligned", pcm)):
+            np.save(base / f"output.{key}.npy", data)
+        audio = mux_verified(imageio_ffmpeg.get_ffmpeg_exe(), frames, pcm, 12.5, base / "output.mp4", True)
+        write(base / "stage_a.json", dict(prompt_sha256=PIN, anchored=False))
+        write(base / "stage_c.json", dict(audio=audio, frames=len(frames), samples=len(pcm),
+              audio_samples_in=len(pcm), output_sha256=hashlib.sha256((base/"output.mp4").read_bytes()).hexdigest()))
+        torch.save(dict(video=torch.zeros(1), audio=torch.ones(2), fps=12.5), base / "latents_opt.pt")
+        for i in range(4):
+            write(base / f"result-rank{i}.json", dict(rank=i, name="fixture", preset="draft", steps=10,
+                  full_generation=True, finite=True, socket_fallback=False, ib_channels=136,
+                  resident_growth_bytes=0, pswpout_delta=0, pinned_growth_bytes=0, pinned_bytes=0,
+                  rss_growth_bytes=0, generation_sha256=PIN, delivery_sha256=PIN,
+                  execution_policy_sha256=PIN, weight_manifest_sha256=PIN,
+                  video_sha256=bytes_hash(np.zeros(1,np.float32)), audio_sha256=bytes_hash(np.ones(2,np.float32))))
+            write(base / f"steps-rank{i}.json", [{"step": j} for j in range(10)])
+        write(base / "launch.json", dict(commit=COMMIT, run_id="fixture", exit_codes=[0]*4, weight_manifest_sha256=PIN))
+        cls.pin = issue(base, COMMIT, PIN)
+        verify(base, "receipt.json", cls.pin, COMMIT, PIN)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        shutil.copytree(self.src, self.root, dirs_exist_ok=True)
+
+    def reject(self, name="receipt.json", commit=COMMIT, pin=None):
+        with self.assertRaises(ValueError):
+            verify(self.root, name, pin or self.pin, commit, PIN)
+
+    def mutate_rank(self, **changes):
+        path = self.root / "result-rank1.json"
+        write(path, {**json.loads(path.read_bytes()), **changes})
+        with self.assertRaises(ValueError):
+            issue(self.root, COMMIT, PIN, "new.json")
+
+    def test_01_missing(self):
+        (self.root / "result-rank2.json").unlink()
+        self.reject()
+
+    def test_02_duplicate(self):
+        self.mutate_rank(rank=0)
+
+    def test_03_wrong_commit(self):
+        self.reject(commit="c"*40)
+
+    def test_04_short(self):
+        self.mutate_rank(full_generation=False, steps=2)
+
+    def test_05_pixel(self):
+        np.load(self.root / "output.rgb.npy", mmap_mode="r+")[0,0,0,0] = 1
+        self.reject()
+
+    def test_06_sample(self):
+        np.load(self.root / "output.pcm.npy", mmap_mode="r+")[0,0] = .9
+        self.reject()
+
+    def test_07_pts(self):
+        with self.assertRaises(ValueError):
+            validate_pts([0, .08, .19], 12.5, 3)
+
+    def test_08_loudness(self):
+        for loud, peak in ((-15, -2), (-14, -1.4)):
+            with self.assertRaises(ValueError):
+                check_levels(dict(status="calibrated", target=-14, limiter_db=1., cor=.99),
+                             dict(lufs=loud, dbtp=peak), 150000)
+
+    def test_09_escape(self):
+        with self.assertRaises(ValueError):
+            checked(self.root, "../escape.json")
+
+    def test_10_window(self):
+        base = np.zeros((4,2,2,3), np.uint8)
+        child = np.ones_like(base[:2])
+        with self.assertRaises(ValueError):
+            check_window(base, base, child, 1, 3)
+        edited = base.copy()
+        edited[1:3] = child
+        check_window(base, edited, child, 1, 3)
+
+    def test_11_health(self):
+        for key in ("resident_growth_bytes", "pswpout_delta", "socket_fallback", "pinned_growth_bytes"):
+            self.mutate_rank(**{key: 1})
+
+    def test_12_bad_count(self):
+        p = self.root / "receipt.json"
+        d = json.loads(p.read_bytes())
+        d["l4"]["samples"] -= 1
+        write(p, d)
+        self.reject(pin=hashlib.sha256(p.read_bytes()).hexdigest())
+
+    def test_13_empty_result(self):
+        write(self.root / "result-rank1.json", {})
+        self.reject()
+
+    def test_14_mp4_mutation(self):
+        p = self.root / "output.mp4"
+        data = bytearray(p.read_bytes())
+        data[-1] ^= 1
+        p.write_bytes(data)
+        self.reject()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1552,7 +1552,7 @@ class PortableChecks(unittest.TestCase):
         )
         hits = []
         for path in tracked:
-            if not path.is_file() or path.name in {"ci.yml", "test_portable.py"}:
+            if not path.is_file():
                 continue
             txt = path.read_text(encoding="utf-8", errors="ignore")
             for match in pat.finditer(txt):

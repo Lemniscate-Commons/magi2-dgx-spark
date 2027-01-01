@@ -192,6 +192,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     keep.add_argument("--no-sparse", action="store_true", help="Force dense BF16 on every attention layer")
     ap.add_argument("--weight-manifest")
     ap.add_argument("--weight-sha256")
+    ap.add_argument("--expected-latents", help="Pinned regression table keyed by queue job ID")
     ap.add_argument("--exact-steps", type=int, nargs="+", default=None,
                     help="Exclude dense Sage only. Does not disable sparse attention, tail-sage or MagCache.")
     ap.add_argument(
@@ -485,6 +486,16 @@ class ResidentRun:
             shape.append((name, fields, bool(req["image"]), [sorted(g) for g in req["reference_groups"]]))
         signature = hashlib.sha256(json.dumps([opts, shape, policy()], sort_keys=True).encode()).hexdigest()
         self.consensus(signature, "Request or execution policy differs across ranks")
+
+        self.expected = None
+        if self.args.expected_latents:
+            def expected():
+                table = json.loads(Path(self.args.expected_latents).read_bytes())
+                if any(name not in table for name, _ in jobs):
+                    raise ValueError("Missing job in expected latents")
+                return table
+            self.expected = self.local(expected, "Invalid expected latent hashes")
+            self.consensus(json.dumps(self.expected, sort_keys=True), "Regression controls differ")
 
         # Rank zero alone reads media. Resolve the manifest before the model load.
         def prepare():
@@ -987,6 +998,9 @@ class ResidentRun:
             h.update(raw)
             components[k + "_sha256"] = hashlib.sha256(raw).hexdigest()
         self.consensus(h.hexdigest(), "Latent mismatch across ranks")
+        if self.expected is not None:
+            expected = self.expected[out.name]
+            self.verify(components == expected, f"Latent drift in {out.name}: {components} vs {expected}")
         timings = dict(
             denoise_s=elapsed,
             profile=args.profile,

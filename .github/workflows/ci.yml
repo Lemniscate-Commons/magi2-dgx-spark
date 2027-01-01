@@ -12,6 +12,7 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
+        optimize: ["", "-O"]
     steps:
       - uses: actions/checkout@v4
 
@@ -42,7 +43,18 @@ jobs:
       - name: Run portable unit, static-scope and mocked orchestration tests
         env:
           PYTHONPATH: src
-        run: python -m unittest -v tests/test_portable.py
+        run: python ${{ matrix.optimize }} -m unittest discover -v -s tests -p 'test_*[eg].py'
+
+      - name: Wheel entry points without runtime dependencies
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/dist" .
+          python -m venv "$RUNNER_TEMP/clean"
+          source "$RUNNER_TEMP/clean/bin/activate"
+          python -m pip install --no-deps "$RUNNER_TEMP"/dist/*.whl
+          cd "$RUNNER_TEMP"
+          magi2-quant --help
+          magi2-stage --help
+          magi2-unified --help
 
       - name: Tracked-file generic hygiene scan
         run: |
@@ -61,7 +73,7 @@ jobs:
           hits = []
           for rel in tracked:
               p = pathlib.Path(rel)
-              if not p.is_file() or p.name in {"ci.yml", "test_portable.py"}:
+              if not p.is_file():
                   continue
               txt = p.read_text(encoding="utf-8", errors="ignore")
               for m in pat.finditer(txt):

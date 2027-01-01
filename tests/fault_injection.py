@@ -21,7 +21,7 @@ def worker(rank, url=None):
         run = object.__new__(runtime.ResidentRun)
         run.rank, run.dist, run.torch = rank, dist, torch
         run.device = torch.device("cuda:0" if gpu else "cpu")
-        run.args = SimpleNamespace()
+        run.args = SimpleNamespace(expected_latents=None)
         os.environ["MAGI_FUSE_QK"] = "0" if rank == 1 else "1"
 
         def expect(label, fn):

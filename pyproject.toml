@@ -24,7 +24,7 @@ runtime = [
   "torch==2.13.0", "torchvision==0.28.0", "transformers==5.17.0",
   "triton==3.7.1", "comfy-kitchen==0.2.41", "safetensors==0.8.0",
   "numpy>=1.26", "soundfile>=0.12.1", "pillow>=10", "imageio[ffmpeg]==2.37.3",
-  "einops>=0.8", "diffusers==0.38.0", "pydantic==2.12.2", "openai>=2",
+  "einops>=0.8", "diffusers==0.38.0", "pydantic==2.12.2",
 ]
 sage = ["sageattention==2.2.0"]
 flashinfer = ["flashinfer-python==0.7.8"]

@@ -1,0 +1,190 @@
+"""Read-only L0-L5 verification. Pin the receipt, revision and inventory out of band."""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+
+import numpy as np
+
+from magi2_gb10.runtime.delivery import RATE, align_pcm, bytes_hash, correlation, inspect_audio
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def checked(root, name):
+    root = Path(root).resolve(strict=True)
+    path = (root / name).resolve()
+    require(path.is_relative_to(root) and path.is_file(), f"Missing or unsafe path: {name}")
+    return path
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def read(root, name):
+    return json.loads(checked(root, name).read_bytes())
+
+
+def check_window(base, actual, child, start, end):
+    require(0 <= start < end <= len(base) and actual.shape == base.shape and
+            actual.dtype == child.dtype == base.dtype, "Invalid child window")
+    require(np.array_equal(base[:start], actual[:start]) and np.array_equal(base[end:], actual[end:])
+            and np.array_equal(actual[start:end], child), "Child or parent bytes changed")
+
+
+def validate_pts(times, fps, count):
+    require(len(times) == count and all(abs(t - i / fps) <= 1e-6 for i, t in enumerate(times)),
+            "Frame count or PTS mismatch")
+
+
+def check_levels(audio, measured, samples):
+    peak, level = measured["dbtp"], measured["lufs"]
+    require(peak is None or math.isfinite(peak) and peak <= -1.5, "Unsafe AAC true peak")
+    if audio["status"] == "silent":
+        require(level is None and audio["source"]["lufs"] is None, "False silence")
+    elif samples < 3 * RATE:
+        require(audio["status"] == "short" and level is not None, "Short clip status")
+    else:
+        require(audio["status"] == "calibrated" and audio["target"] in (-14, -16, -18)
+                and level is not None and abs(level - audio["target"]) <= .10, "Long clip LUFS")
+        require(0 <= audio["limiter_db"] <= 3 and .95 <= audio["cor"] <= 1.000001, "Dynamics")
+
+
+def inspect_video(path, shape, fps, samples):
+    import av
+    times = []
+    pixels = hashlib.sha256()
+    packets = hashlib.sha256()
+    with av.open(str(path)) as file:
+        require(len(file.streams) == 2 and len(file.streams.video) == len(file.streams.audio) == 1,
+                "Unexpected stream layout")
+        v, a = file.streams.video[0], file.streams.audio[0]
+        require(v.codec_context.name == "h264" and a.codec_context.name == "aac" and
+                a.codec_context.sample_rate == RATE and a.codec_context.channels == 2 and a.start_time == 0 and
+                a.duration * a.time_base * RATE == samples, "Codec, start or AAC sample count")
+        for packet in file.demux(v):
+            packets.update(bytes(packet))
+            for frame in packet.decode():
+                require((frame.height, frame.width) == tuple(shape[1:3]), "Encoded frame geometry")
+                times.append(float(frame.pts * frame.time_base))
+                pixels.update(frame.to_ndarray(format="rgb24").tobytes())
+    validate_pts(times, fps, shape[0])
+    return dict(decoded_sha256=pixels.hexdigest(), payload_sha256=packets.hexdigest(), pts=times)
+
+
+def ranks(root, launch, pin):
+    rows = []
+    names = {f"result-rank{i}.json" for i in range(4)}
+    require({p.name for p in root.glob("result-rank*.json")} == names, "Rank coverage")
+    for i in range(4):
+        row = read(root, f"result-rank{i}.json")
+        require(isinstance(row, dict) and type(row.get("rank")) is int and row["rank"] == i,
+                "Missing or duplicate rank")
+        n = {"quality": 16, "draft": 10}.get(row.get("preset"))
+        require(n and row.get("steps") == n and row.get("name") == launch["run_id"] and
+                row.get("full_generation") is True and row.get("finite") is True, "Probe or wrong scope")
+        require(row.get("socket_fallback") is False and row.get("ib_channels") == 136 and
+                row.get("pswpout_delta") == row.get("resident_growth_bytes") == 0 and
+                row["pinned_growth_bytes"] <= 0 and row["pinned_bytes"] >= 0 and
+                row["rss_growth_bytes"] <= 5 * 2**30, "Transport or residency")
+        require(row["weight_manifest_sha256"] == pin, "Weight mismatch")
+        steps = read(root, f"steps-rank{i}.json")
+        require([s["step"] for s in steps] == list(range(n)), "Step sequence")
+        rows.append(row)
+    for key in ("generation_sha256", "execution_policy_sha256", "delivery_sha256",
+                "video_sha256", "audio_sha256"):
+        require(re.fullmatch("[a-f0-9]{64}", rows[0][key]) and
+                all(row[key] == rows[0][key] for row in rows), "Rank mismatch: " + key)
+    return rows
+
+
+def evidence(root, commit, pin):
+    import imageio_ffmpeg
+    import torch
+    root = Path(root).resolve(strict=True)
+    launch = read(root, "launch.json")
+    require(re.fullmatch("[a-f0-9]{40}", commit) and launch["commit"] == commit and
+            re.fullmatch("[a-f0-9]{64}", pin) and launch["weight_manifest_sha256"] == pin and
+            launch["exit_codes"] == [0] * 4 and launch["run_id"], "Launch scope")
+    rows = ranks(root, launch, pin)
+    a = read(root, "stage_a.json")
+    c = read(root, "stage_c.json")
+    require(re.fullmatch("[a-f0-9]{64}", a["prompt_sha256"]), "Prompt")
+    lat = torch.load(checked(root, "latents_opt.pt"), map_location="cpu", weights_only=True)
+    for key in ("video", "audio"):
+        x = lat[key].contiguous()
+        require(torch.isfinite(x).all().item() and bytes_hash(x.view(torch.uint8).numpy()) ==
+                rows[0][key + "_sha256"], "Latent bytes: " + key)
+    fps = lat["fps"]
+    require(fps in (12.5, 25), "Invalid rate")
+    def array(name):
+        return np.load(checked(root, name), mmap_mode="r", allow_pickle=False)
+    rgb = array("output.rgb.npy")
+    raw = array("output.pcm.npy")
+    aligned = array("output.aligned.npy")
+    audio = c["audio"]
+    require(rgb.ndim == 4 and rgb.dtype == np.uint8 and rgb.shape[3] == 3 and
+            len(rgb) == c["frames"] and audio["fps"] == fps and bytes_hash(rgb) == audio["rgb_sha256"],
+            "RGB shape or encoder input")
+    if a["anchored"]:
+        require(c["frame0_replaced"] is True and bytes_hash(rgb[0]) == c["rgb_anchor_sha256"] ==
+                a["rgb_anchor_sha256"] and re.fullmatch("[0-9a-f]{64}", a["source_sha256"]), "Anchor")
+    samples = round(len(rgb) * RATE / fps)
+    require(samples == c["samples"] == audio["samples"] and len(raw) == c["audio_samples_in"] and
+            np.array_equal(align_pcm(raw, samples), aligned) and bytes_hash(aligned) == audio["aligned_sha256"],
+            "PCM sample alignment")
+    media = checked(root, "output.mp4")
+    require(sha(media) == c["output_sha256"], "MP4 changed")
+    integrity = inspect_video(media, rgb.shape, fps, samples)
+    decoded, levels = inspect_audio(imageio_ffmpeg.get_ffmpeg_exe(), media, samples)
+    require(levels == audio["readback"] and bytes_hash(decoded) == audio["decoded_sha256"] and
+            abs(correlation(aligned, decoded) - audio["cor"]) <= 1e-6, "AAC readback mismatch")
+    check_levels(audio, levels, samples)
+    window = None
+    if "window" in launch:
+        w = launch["window"]
+        child, parent = array(w["child"]), array(w["parent"])
+        check_window(parent, rgb, child, w["start"], w["end"])
+        window = dict(child=bytes_hash(child), parent=bytes_hash(parent), start=w["start"], end=w["end"])
+    files = ["launch.json", "stage_a.json", "stage_c.json", "latents_opt.pt", "output.rgb.npy",
+             "output.pcm.npy", "output.aligned.npy", "output.mp4"]
+    files.extend(f"{kind}-rank{i}.json" for kind in ("steps", "result") for i in range(4))
+    return dict(schema="1.4.1", l0=launch, l1=rows,
+                l2=dict(shape=list(rgb.shape), frames=[bytes_hash(f) for f in rgb], window=window),
+                l3=dict(raw_samples=len(raw), raw_sha256=bytes_hash(raw)),
+                l4=dict(samples=samples, aligned_sha256=bytes_hash(aligned)),
+                l5=dict(video=integrity, audio=audio, output_sha256=c["output_sha256"]),
+                files={name: sha(checked(root, name)) for name in files})
+
+
+def verify(root, name, digest, commit, pin):
+    data = checked(root, name).read_bytes()
+    require(hashlib.sha256(data).hexdigest() == digest, "Receipt pin mismatch")
+    receipt = json.loads(data)
+    for file, expected in receipt["files"].items():
+        require(sha(checked(root, file)) == expected, "Artifact changed: " + file)
+    require(evidence(root, commit, pin) == receipt, "Receipt facts disagree with evidence")
+    return receipt
+
+
+def parser():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("root", type=Path)
+    ap.add_argument("--commit", required=True)
+    ap.add_argument("--weight-sha256", required=True)
+    return ap
+
+
+if __name__ == "__main__":
+    cli = parser()
+    cli.add_argument("--receipt-sha256", required=True)
+    args = cli.parse_args()
+    verify(args.root, "receipt.json", args.receipt_sha256, args.commit, args.weight_sha256)
+    print("PASS L0-L5")
