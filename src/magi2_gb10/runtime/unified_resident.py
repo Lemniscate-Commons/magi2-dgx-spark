@@ -190,6 +190,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Requested fraction, raised when mandatory coverage needs more blocks",
     )
     keep.add_argument("--no-sparse", action="store_true", help="Force dense BF16 on every attention layer")
+    ap.add_argument("--cond-cache-dir", help="Private Stage-A disk cache on rank zero (default off)")
+    ap.add_argument("--cond-cache-entries", type=int, default=4)
+    ap.add_argument("--cond-cache-mib", type=int, default=256)
     ap.add_argument("--weight-manifest")
     ap.add_argument("--weight-sha256")
     ap.add_argument("--expected-latents", help="Pinned regression table keyed by queue job ID")
@@ -252,6 +255,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--dry-run", action="store_true", default=False)
     args = ap.parse_args(argv)
+    if min(args.cond_cache_entries, args.cond_cache_mib) <= 0:
+        ap.error("Stage-A cache limits must be positive")
     if args.image and args.no_image:
         ap.error("Choose one of --image and --no-image")
     return resolve_schedule(args)
@@ -741,48 +746,111 @@ class ResidentRun:
         self.local(self.trace.flush, "Trace write failed")
         self.checkpoint("post_load")
 
+    def _resolved_geometry(self, spec):
+        pipe = self.d.pipe
+        wh = ((spec["width"], spec["height"]) if spec["width"]
+              else pipe.SIZES[spec["resolution"]][spec["aspect_ratio"]])
+        frames = spec["frames"]
+        if frames is None:
+            stride = self.ec.vae_stride[0]
+            n, _ = pipe.latent_lengths(spec["seconds"], spec["fps"], stride)
+            native = 1 + stride * (n - 1)
+            frames = native + _compute_tail_dup(
+                spec["fps"], native, spec["seconds"], self.args.trim_tail_dup, pipe
+            )
+        return *wh, frames, spec["fps"], spec["seconds"]
+
     def encode(self, req, spec, out):
+        from contextlib import ExitStack
+        from copy import copy
+        from magi2_gb10.runtime import cond_cache as cc
+        args, d = self.args, self.d
+        if not args.cond_cache_dir or not self.manifest or not cc.supported(spec):
+            return self._encode(req, req, spec, out, "bypass" if args.cond_cache_dir else "off")
+        from magi2_gb10.runtime.streaming_qwen_tp4 import TARGET_LAST_LAYER
+
+        local = self.local(lambda: cc.environment_id(d, self.rank), "Encoder fingerprint failed")
+        environments = [None] * 4
+        self.dist.all_gather_object(environments, local)
+        with ExitStack() as snapshots:
+            def lookup():
+                store = cc.Store(args.cond_cache_dir, entries=args.cond_cache_entries,
+                                 max_bytes=args.cond_cache_mib * 2**20)
+                fixed = snapshots.enter_context(cc.snapshot(spec))
+                key = cc.key(fixed, geometry=self._resolved_geometry(spec), layer=TARGET_LAST_LAYER,
+                             manifest=self.manifest, environment=cc.digest(environments))
+                frozen = copy(req)
+                frozen.image = fixed["image"]
+                frozen.reference_groups = d.pipe.parse_groups(json.dumps(fixed["reference_groups"]))
+                blob = store.get(key)
+                cached = cc.deserialize(self.torch, blob, req) if blob is not None else None
+                return frozen, key, store, cached
+
+            row = self.primary(lookup, "Condition cache read or validation failed")
+            hit = [row is not None and row[3] is not None]
+            self.dist.broadcast_object_list(hit, src=0)
+            self.trace.data["conditioning_cache"] = "hit" if hit[0] else "miss"
+            return self._encode(req, row[0] if row else None, spec, out,
+                                self.trace.data["conditioning_cache"], row)
+
+    def _encode(self, req, source, spec, out, status, row=None):
+        from magi2_gb10.runtime.cond_cache import serialize
+
         d = self.d
-        text, stats = d.encode_text_streaming_tp4(
-            d.pipe,
-            req.prompt if req else "",
-            req.reference_groups if req else [],
-            self.rank,
-            self.device,
-            root=d.MODEL, inventory=self.inventory,
-        )
-        text_sha = hashlib.sha256(_digest(self.torch, text)).hexdigest()
-        self.consensus(text_sha, "Text mismatch across ranks")
+        if status == "hit":
+            text, stats = None, {}
+        else:
+            text, stats = d.encode_text_streaming_tp4(
+                d.pipe,
+                source.prompt if source else "",
+                source.reference_groups if source else [],
+                self.rank,
+                self.device,
+                root=d.MODEL, inventory=self.inventory,
+            )
+            self.consensus(hashlib.sha256(_digest(self.torch, text)).hexdigest(), "Text mismatch across ranks")
 
         def media():
             from magi2_gb10.runtime.provenance import freeze_frame
             from copy import copy
+
             ts = time.perf_counter()
             size = {"size": (spec["width"], spec["height"])} if spec["width"] else {}
             self.anchor_rgb = None
-            frozen = copy(req)
-            if req.image:
+            frozen = copy(source)
+            pkg = row[3] if row else None
+            if source.image:
                 wh = size.get("size") or d.pipe.SIZES[spec["resolution"]][spec["aspect_ratio"]]
+
                 def crop(path):
                     img = d.pipe.resizecrop(d.pipe.load_image(path), wh[1], wh[0])
                     return d.np.asarray(img.resize(wh, d.Image.Resampling.LANCZOS))
-                with freeze_frame(req.image, crop) as (path, self.anchor_rgb, digest):
-                    frozen.image = path
-                    pkg = d.encode_media_encoder_only(d.pipe, frozen, text, self.device, root=d.MODEL, **size)
-                    pkg["request"]["image"] = req.image
+
+                with freeze_frame(source.image, crop) as (path, self.anchor_rgb, digest):
+                    if pkg is None:
+                        frozen.image = path
+                        pkg = d.encode_media_encoder_only(d.pipe, frozen, text, self.device, root=d.MODEL, **size)
                     stats["source_sha256"] = digest
                     stats["rgb_anchor_sha256"] = hashlib.sha256(self.anchor_rgb.tobytes()).hexdigest()
-            else:
-                pkg = d.encode_media_encoder_only(d.pipe, req, text, self.device, root=d.MODEL, **size)
+            elif pkg is None:
+                pkg = d.encode_media_encoder_only(d.pipe, source, text, self.device, root=d.MODEL, **size)
+            if row:
+                pkg["request"] = asdict(req)
+            elif source.image:
+                pkg["request"]["image"] = req.image
             if (pkg["first_frame"] is None) != (req.image is None):
                 raise RuntimeError("Unexpected first-frame conditioning")
             stats.update(
-                media_s=time.perf_counter() - ts,
-                text_sha256=text_sha,
+                conditioning_cache=status, media_s=time.perf_counter() - ts,
+                text_sha256=hashlib.sha256(_digest(self.torch, pkg["text"] if text is None else text)).hexdigest(),
                 prompt_sha256=hashlib.sha256(req.prompt.encode()).hexdigest(),
                 references=len(req.reference_groups),
                 anchored=req.image is not None,
             )
+            if row:
+                stats["cache_key"] = row[1]
+                if status == "miss":
+                    stats["cache_write"] = row[2].put(row[1], serialize(self.torch, pkg))
             _save_json(out / "stage_a.json", stats)
             if self.args.save_artifacts:
                 cond_path = out / "cond_opt.pt"
