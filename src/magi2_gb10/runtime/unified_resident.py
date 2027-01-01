@@ -646,12 +646,20 @@ class ResidentRun:
             self.torch.cuda.synchronize()
             self.dist.barrier()
         except Exception as first:
-            try:
+            def close_trace():
                 trace.end()
                 trace.data["cancelled_phase" if isinstance(first, Cancelled) else "failed_phase"] = trace.job
                 trace.flush()
-            except Exception as secondary:
-                first.add_note(f"Trace cleanup failed: {secondary!r}")
+
+            if isinstance(first, Cancelled):
+                # Only a synchronized cancellation may vote here. A cleanup failure
+                # must reach every worker before generate() can accept a stop.
+                self.local(close_trace, "Cancellation cleanup failed")
+            else:
+                try:
+                    close_trace()
+                except Exception as secondary:
+                    first.add_note(f"Trace cleanup failed: {secondary!r}")
             raise
         self.local(trace.end, "Trace end failed")
         self._collect()
@@ -941,13 +949,17 @@ class ResidentRun:
                 except (OSError, ImportError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                     return dict(state="skipped_error", error=type(exc).__name__)
 
-            result = self.primary(attempt, "Preview failed")
+            try:
+                result = self.primary(attempt, "Preview failed")
+            finally:
+                self._collect()
+                self.local(lambda: self._release("preview", "director", self.d.usage()[0]),
+                           "Preview cache release failed")
+                self.dist.barrier()
             update = [result]
             self.dist.broadcast_object_list(update, src=0)
             previews[-1].update(update[0])
             self.primary(lambda: _save_json(out / "previews.json", previews), "Preview receipt failed")
-            self._collect()
-            self.dist.barrier()
 
         return PreviewSequence(seq, selected, observe, execute)
 
@@ -955,7 +967,8 @@ class ResidentRun:
         self.anchor_rgb = None
         self._collect()
         self.dist.barrier()
-        self._release("cancelled", "manual", self.d.usage()[0])
+        self.local(lambda: self._release("cancelled", "manual", self.d.usage()[0]),
+                   "Cancellation cache release failed")
         self.dist.barrier()
         self.checkpoint("cancelled")
         final = self.checkpoints[-1]
@@ -1341,6 +1354,10 @@ class ResidentRun:
             f"comparable_group={self.args.comparable_group}",
             flush=True,
         )
+        try:
+            self._cancel_boundary(0)
+        except Cancelled:
+            return self._cancelled(name, out, 0)
         if self.inventory is not None:
             from magi2_gb10.runtime.provenance import identity
             def unchanged():

@@ -53,6 +53,17 @@ def worker(rank, url=None):
                 path.mkdir()
             expect("Receipt write failed", lambda: run.save(path, {}))
             run.save(path.with_name("control.json"), {"rank": rank})
+        def broken_close():
+            if rank == 2:
+                raise OSError("injected trace failure")
+
+        def stop():
+            raise runtime.Cancelled(1)
+
+        run.trace = SimpleNamespace(data={}, job={}, begin=lambda name: None, end=broken_close, flush=lambda: None)
+        expect("Cancellation cleanup", lambda: run._phase("stage_b", stop))
+        run.trace.end, run.trace.flush = run.trace.flush, broken_close
+        expect("Cancellation cleanup", lambda: run._phase("stage_b", stop))
         print("CONTROL PASS", rank, flush=True)
     finally:
         dist.destroy_process_group()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Manual controls at solver boundaries and isolated, composition-only thumbnails."""
+import os
 from pathlib import Path
 import stat
 
@@ -43,9 +44,16 @@ def positions(count):
 def thumbnail_shape(height, width):
     if min(height, width) <= 0:
         raise ValueError("Invalid latent geometry")
-    if height >= width:
-        return min(height, 32), min(width, 18)
-    return min(height, 18), min(width, 32)
+    scale = min(1., 32 / max(height, width), 24 / min(height, width))
+    return max(1, round(height * scale)), max(1, round(width * scale))
+
+
+def drop_decoder_pages(folder):
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    for name in ("config.json", "model.safetensors"):
+        with (Path(folder) / name).open("rb") as f:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 class PreviewSequence:
@@ -80,14 +88,17 @@ def render(folder, step, video, video_t, velocity, out):
     if target == tuple(video.shape[-2:]):
         raise ValueError("Refuse full-size in-residence previews")
     device = video.device
-    with torch.random.fork_rng(devices=[device.index]), torch.no_grad():
+    with torch.random.fork_rng(devices=[device]), torch.no_grad():
         sigma = video_t.to(device=device, dtype=torch.float32).reshape(1, -1, 1, 1)
         estimate = video.float() - sigma * velocity.float()
         scaled = torch.nn.functional.interpolate(
             estimate.permute(1, 0, 2, 3), size=target, mode="bilinear", align_corners=False, antialias=True
         ).permute(1, 0, 2, 3).contiguous()
         del estimate, video, velocity
-        decoder = get_turbo_vaed(str(folder), device, torch.bfloat16)
+        try:
+            decoder = get_turbo_vaed(str(folder), device, torch.bfloat16)
+        finally:
+            drop_decoder_pages(folder)
         frames = decoder.decode(scaled[None].to(torch.bfloat16))[0]
         count = 1 + 4 * (scaled.shape[1] - 1)
         h, w = (16*x for x in target)
