@@ -152,7 +152,6 @@ class BindingTests(unittest.TestCase):
             _spec(b, dict(prompt="test", fps=12.5), Path("req.json"))
 
     def test_allow_swap_controls_publish_gate(self):
-        import numpy as np
         with tempfile.TemporaryDirectory() as tmp:
             for allow in (False, True):
                 out = Path(tmp) / f"run-{allow}"
@@ -184,7 +183,7 @@ class BindingTests(unittest.TestCase):
                 run.save = lambda path, data: None
                 run.encode = lambda req, spec, o: {"request": spec}
                 run.denoise = lambda cond, spec, o: (
-                    {"video": np.zeros((1,), np.uint8), "audio": np.zeros((1,), np.uint8)},
+                    {"video": object(), "audio": object()},
                     {"steps": [{}]*16, "finite": True, "latents_sha256": "a"*64, "video_sha256": "b"*64, "audio_sha256": "c"*64},
                 )
                 run.decode = lambda lat, spec, o: {"ok": True}
@@ -206,7 +205,25 @@ class BindingTests(unittest.TestCase):
                         self.assertTrue((out / ".staged.mp4").is_file())
 
     def test_loudnorm_refusal_preserves_raw_artifacts(self):
-        import numpy as np
+        class _Arr:
+            def __init__(self, shape):
+                self.shape = tuple(shape)
+                self.ndim = len(self.shape)
+
+            def __len__(self):
+                return self.shape[0]
+
+            def __getitem__(self, item):
+                if isinstance(item, slice):
+                    n = len(range(*item.indices(self.shape[0])))
+                    return _Arr((n,) + self.shape[1:])
+                return _Arr(self.shape[1:])
+
+        fake_np = SimpleNamespace(
+            isfinite=lambda a: SimpleNamespace(all=lambda: True),
+            pad=lambda a, pad_width: _Arr((a.shape[0] + pad_width[0][1],) + a.shape[1:]),
+            save=lambda p, arr: Path(p).write_bytes(b"npy"),
+        )
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             run = object.__new__(resident.ResidentRun)
@@ -223,19 +240,19 @@ class BindingTests(unittest.TestCase):
             run.dist = SimpleNamespace(broadcast_object_list=lambda arr, src=0: None)
             run.primary = lambda fn, label="": fn()
             run.d = SimpleNamespace(
-                np=np,
+                np=fake_np,
                 torch=SimpleNamespace(save=fake_save),
                 MODEL=Path(tmp),
                 stream_load=SimpleNamespace(advise_magi=lambda m: None),
-                decode_video_sp4=lambda *a, **kw: (np.full((5, 16, 16, 3), 120, np.uint8), {}),
+                decode_video_sp4=lambda *a, **kw: (_Arr((5, 16, 16, 3)), {}),
                 pipe=SimpleNamespace(
                     SIZES={"540p": {"9:16": (16, 16)}},
                     AudioVAE=lambda *a, **kw: None,
-                    Magi2Pipeline=SimpleNamespace(_decode_audio=lambda dec, audio: np.zeros((17640, 2), np.float32)),
+                    Magi2Pipeline=SimpleNamespace(_decode_audio=lambda dec, audio: _Arr((17640, 2))),
                 ),
                 mux=fail_mux,
             )
-            lat = {"video": np.zeros((1, 2, 1, 1), np.float32), "audio": np.zeros((1,), np.float32)}
+            lat = {"video": _Arr((1, 2, 1, 1)), "audio": _Arr((1,))}
             spec = dict(width=16, height=16, frames=5, fps=12.5, seconds=0.4, resolution="540p", aspect_ratio="9:16", image=None)
             with self.assertRaisesRegex(ValueError, "refused"):
                 run.decode(lat, spec, out)
