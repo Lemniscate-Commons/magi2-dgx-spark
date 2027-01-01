@@ -1,0 +1,11 @@
+{
+  "prompt": "Cinematic 9:16 vertical live-action portrait shot on an 85mm f/1.4 cinema prime lens in a rainy neon-lit Tokyo side street at night, extremely shallow depth of field with creamy out-of-focus bokeh circles across the entire background and foreground edges, razor-sharp focus locked strictly on the young East Asian woman's eyes, eyelashes, and wet dark bangs.\n[0.0s–5.0s] Medium close-up under a clear vinyl umbrella beaded with glistening raindrops. She looks slightly off-camera toward warm amber ramen-shop signage; distant cyan and magenta neon signs dissolve into huge soft circular bokeh behind her. Crisp micro-reflections of neon light dance in her pupils and along the wet edge of her dark wool coat collar.\n[5.0s–10.0s] Slow, buttery 85mm push-in to a tight portrait as she turns her gaze directly into the lens with a subtle, poised half-smile and one slow natural blink. Fine translucent water droplets slide down the clear umbrella canopy in the blurred foreground while every stray hair strand and eyelash on the focal plane stays intensely crisp.\n[10.0s–15.0s] She lifts one gloved hand slightly to tilt the umbrella back, revealing a faint ribbon of rain mist catching the magenta backlight behind her shoulders while the camera glides gently right, keeping her eyes dead-sharp against the velvety blurred street lights.\nAudio: Rich binaural night ambience — soft steady patter of rain tapping directly on a taut plastic umbrella overhead, distant muffled city traffic and a soft commuter train hum fading left to right, faint wet footsteps on asphalt, and an intimate lo-fi warm Rhodes piano chord sustaining gently underneath. No spoken dialogue, no text overlays, no watermarks.\n",
+  "image": null,
+  "reference_groups": [],
+  "seconds": 15,
+  "resolution": "540p",
+  "aspect_ratio": "9:16",
+  "fps": 12.5,
+  "seed": 121,
+  "enhance_prompt": false
+}

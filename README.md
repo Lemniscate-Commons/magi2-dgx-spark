@@ -1,14 +1,14 @@
-# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.4.0)
+# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.4.1)
 
 English · [简体中文](README_zh.md)
 
 [![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
-Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load (`69.24 GiB/rank`), zero new swap-out pages, zero memory leak, and receipt-backed measurements (`26m 12.56s` Quality / `19m 56.90s` Draft at 720p 15 s 7-ref)**.
+The performance and residency figures in this introduction come from v1.4.0. Run SandAI’s **482B** (`~27B` active, 40-layer, `64 Q / 8 KV` GQA, `16 MoE heads × 256 experts top-8`) **MAGI-2** joint video+audio DiT at **native 720p (`720 × 1280`) and 540p (`512 × 896`) for 15-second multi-shot clips** across four NVIDIA DGX Spark (GB10, Blackwell SM 12.1, 128 GB UMA) nodes wired in a switchless 200 GbE ConnectX-7 ring—with **one single-process resident load (`69.24 GiB/rank`), zero new swap-out pages, zero memory leak, and receipt-backed measurements (`26m 12.56s` Quality / `19m 56.90s` Draft at 720p 15 s 7-ref)**.
 
 > **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
-## Choose a Preset (`v1.4.0`)
+## Choose a Preset (`v1.4.1`)
 
 `v1.4.0` separates the engine stack (`--profile v1.4`, default) from the sampling schedule (`--preset quality|draft`, default `quality`). Both presets enable three **bit-identical** systems upgrades—async **BF16 Local-Q** (`runtime/local_q.py`), **peer-major QK/gate Ulysses layout** (`qk96.py` / `cx7_ring.py`), and **P1-05 lazy INT8 MoE scratch allocation** (`int8_moe.py`, `-304 MiB` peak/call)—while retaining `30%` Path 1A sparse attention, protected SM121 INT8 MoE (`<= 200,000` padded tokens on both presets), mixed BF16-conv SP-4 VAE, and lockstep UMA hygiene.
 
@@ -54,7 +54,7 @@ All warm measurements below come from the byte-equivalent `v1.3-rc` candidate on
 | **720p 7-ref five-look** | 199,509 | 27m 31.78s | **26m 41.02s** | **-50.76 s (-3.07%)** | `29.65 / 1,522.21 / 49.17` |
 
 - **720p paired quality vs `v1.2.0`**: Fixed 4-look small-face median `0.6481 → 0.6521` (`+0.0040`), zero cut-frame drift, raw PCM cosine `0.99695`, onset F1 `0.99237`, same-latent mixed-VAE vs FP32 `55.08 dB` (`MAE 0.197/255`).
-- **Profile fallback**: Default is `--profile v1.3` (`--moe-precision int8 --vae-dtype bf16_conv`). Pass `--profile v1.2` for W4A16 MoE + FP32 VAE, `--profile v1.1` for C1 + dense BF16 final step, or `--profile v1.0` for original BF16 attention. See [benchmarks](docs/BENCHMARKS.md) and [error budget](docs/ERROR_BUDGET.md) for per-shot details and caveats.
+- **Profile fallback**: Default is `--profile v1.4` (`--moe-precision int8 --vae-dtype bf16_conv`). Pass `--profile v1.2` for W4A16 MoE + FP32 VAE, `--profile v1.1` for C1 + dense BF16 final step, or `--profile v1.0` for original BF16 attention. See [benchmarks](docs/BENCHMARKS.md) and [error budget](docs/ERROR_BUDGET.md) for per-shot details and caveats.
 
 ## v1.2.0 · Warm generation on four GB10 nodes
 
@@ -194,30 +194,34 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks; verify NET/IB
 ```
 
-### 4. Launch v1.4 Single-Process Resident Native 720p (or 540p)
+### 4. Native generation and audio delivery
 
-Place your own first-frame image on rank 0 (e.g. `inputs/sample-portrait.png`) and run the same command on all four ranks:
+The v1.4.1 candidate defaults to v1.4 quality. Run each command on all four hosts. The public [Tokyo Rain](configs/public/tokyo_rain_540p5.json) example uses seed 121 and no reference assets. For image conditioning, supply `inputs/sample-portrait.png` on rank 0. The [six-group example](configs/six_groups.example.json) contains placeholders only.
+
+Use `--loudnorm` to prevent clipping. With it disabled, peaks above 0 dBTP trigger a warning. Clips below three seconds use peak-constrained linear gain. Longer clips try −14, −16 and −18 LUFS with an AAC readback ceiling of −1.5 dBTP. Silence has a separate status. Raw PCM, aligned PCM and the final file have distinct checks. Publication waits for all four ranks.
 
 ```bash
+bash scripts/run_unified.sh --run-id tokyo5 --profile v1.4 --preset quality --config configs/public/tokyo_rain_540p5.json --loudnorm
+
 # Dry-run (validates profile, preset, and resolved schedule without initializing CUDA):
 bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
-    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png --dry-run
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm --dry-run
 
 # Live 4-node Native 720p 15s Quality (v1.4 default: Euler-16 + BF16 Local-Q + Peer-QK + P1-05 INT8 MoE + mixed VAE):
 bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
-    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm
 
 # Live 4-node Native 720p 15s Draft preview (~19m 57s 7-ref / ~16m 05s T2V, paired UniPC2-10, see trade-offs above):
 bash scripts/run_unified.sh --run-id demo720_draft --profile v1.4 --preset draft \
-    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm
 
 # Fallback to W4A16 MoE + FP32 VAE (or sequences > 200,000 padded tokens):
 bash scripts/run_unified.sh --run-id demo720_v12 --profile v1.2 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --image inputs/sample-portrait.png
+    --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm
 
 # Live 4-node 540p 15s (~8m 20s Quality / ~6m 24s Draft for T2V):
 bash scripts/run_unified.sh --run-id demo540 --profile v1.4 --preset draft --resolution 540p --aspect 9:16 \
-    --seconds 15 --fps 12.5 --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
+    --seconds 15 --fps 12.5 --config configs/public/tokyo_rain_540p15.json --loudnorm
 ```
 
 The original three-process phase-separated launcher remains available as a reference control via `bash scripts/run_benchmark_540p.sh --run-id demo540`.
@@ -227,11 +231,13 @@ The original three-process phase-separated launcher remains available as a refer
 Copy [the queue example](configs/jobs.example.json), set your media on rank 0 and pass the same queue to each rank. Use a fresh run ID. Results go under `MAGI2_RUN_DIR/<run-id>/<id>`.
 
 ```bash
-bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --dry-run
-bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --save-artifacts
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --loudnorm --dry-run
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --loudnorm --save-artifacts
 ```
 
 A job accepts inline fields or `{"id":"shot","config":"request.json"}`. Use `"image":null` and `"reference_groups":[]` for unanchored text-to-video. A group can contain an image, audio, video or a paired video and audio within the upstream model limits. The runner preserves the prompt. Use `--no-protect-id-refs` for unrelated leading references. Override geometry with `--geometry 512 896 65` (width and height in multiples of 16, then exact frames). Choose `--steps N` or a strictly decreasing unshifted curve such as `--step-schedule 1 0.8 0.45 0`. Global CLI overrides affect every job. Short custom schedules need their own quality testing. `--save-artifacts` retains private conditioning and raw arrays. Keep those outside the checkout.
+
+Explicit frames and seconds must agree. For 65 frames at 12.5 fps, omit seconds or use 5.2. The `--exact-steps` list excludes dense Sage subject to the tail override. Sparse attention and MagCache have separate controls. For verification, use an independently pinned `--weight-manifest` and `--weight-sha256` as described in [architecture](docs/ARCHITECTURE.md).
 
 ## Documentation & Verification
 

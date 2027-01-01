@@ -43,7 +43,7 @@ jobs:
       - name: Run portable unit, static-scope and mocked orchestration tests
         env:
           PYTHONPATH: src
-        run: python ${{ matrix.optimize }} -m unittest discover -v -s tests -p 'test_*[eg].py'
+        run: python ${{ matrix.optimize }} -m unittest discover -v -s tests -p 'test_*[egy].py'
 
       - name: Wheel entry points without runtime dependencies
         run: |

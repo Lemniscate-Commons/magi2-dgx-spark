@@ -1,5 +1,11 @@
 # Roadmap & Research Boundaries (`magi2-4xgb10`)
 
+## v1.4.1 · Current candidate
+
+Scope covers distributed safety, provenance, audio calibration, atomic delivery, receipts and public reproduction. A candidate needs eight paired comparisons with archived hashes plus an anchored clip and all five independent checks. Future editing, caching and 2K work stay outside this scope.
+
+### Historical releases and proposals
+
 ## Completed — v1.0 (Released 30 December 2026)
 
 All v1.0 architectural milestones are implemented and verified on four GB10 nodes with zero swap-out and zero resident leak:

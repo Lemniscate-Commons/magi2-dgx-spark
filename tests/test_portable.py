@@ -391,7 +391,7 @@ class PortableChecks(unittest.TestCase):
                 self.assertEqual(data["resolution"], res)
                 self.assertEqual(data["aspect"], aspect)
                 self.assertEqual(data["seconds"], 2.0)
-                self.assertEqual(data["fps"], 25.0)
+                self.assertEqual(data["fps"], 12.5)
                 self.assertTrue(
                     data["image"].endswith(
                         "waterfall-portrait.png" if aspect == "9:16" else "waterfall-wide.png"

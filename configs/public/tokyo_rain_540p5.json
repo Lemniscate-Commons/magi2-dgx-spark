@@ -1,0 +1,11 @@
+{
+  "prompt": "Cinematic 9:16 vertical live-action portrait shot on an 85mm f/1.4 cinema prime lens in a rainy neon-lit Tokyo side street at night, extremely shallow depth of field with creamy out-of-focus bokeh circles across the entire background and foreground edges, razor-sharp focus locked strictly on the young East Asian woman's eyes, eyelashes, and wet dark bangs.\n[0.0s–2.5s] Medium close-up under a clear vinyl umbrella beaded with glistening raindrops, canopy high above her head and never between lens and face. She looks slightly off-camera toward warm amber ramen-shop signage while crisp micro-reflections of cyan and magenta neon dance in her natural dark-brown irises and along the wet edge of her dark wool coat collar.\n[2.5s–5.0s] Slow, buttery 85mm push-in to a tight portrait as she turns her gaze directly into the lens with a subtle, poised half-smile and one slow natural blink, keeping every stray hair strand and eyelash razor-sharp against velvety blurred street lights.\nAudio: Rich binaural night ambience — crisp steady patter of rain tapping directly on a taut plastic umbrella overhead, distant muffled city traffic hum, faint wet footsteps on asphalt, and one warm Rhodes piano chord sustaining gently underneath. No spoken dialogue, no text overlays, no watermarks.",
+  "image": null,
+  "reference_groups": [],
+  "aspect_ratio": "9:16",
+  "seconds": 5,
+  "fps": 12.5,
+  "resolution": "540p",
+  "seed": 121,
+  "enhance_prompt": false
+}

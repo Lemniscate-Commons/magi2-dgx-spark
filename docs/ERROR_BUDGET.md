@@ -1,5 +1,9 @@
 # 4-Tier Equivalence Ledger, Perceptual QA & Troubleshooting
 
+## v1.4.1 · Current acceptance limits
+
+Preserve each v1.4.0 video and audio latent bit for bit. Reject swap-out, resident growth or Socket transport. The effective stereo sample count is round(frames × 44100 / fps). For calibrated programmes of at least three seconds, accept the highest passing tier within 0.10 LU, true peak at most −1.5 dBTP, limiter reduction at most 3 dB and minimum channel correlation 0.95. Report compression separately. Keep silent and short clips separate. Listening and visual approval remain human decisions.
+
 ## v1.4.0 · Zero-Loss Systems Stack, `draft` Tier Trade-Offs & Rejected Experiments
 
 - **Tier 0 / Bit-Exact Systems Upgrades (`local_q.py`, `qk96.py`/`cx7_ring.py` peer-major layout, `int8_moe.py` P1-05)**: Verified `0`-bit-diff (`latents_sha256`, `video_sha256`, and `audio_sha256` identical across all 8 archived 5 s and 15 s baselines from 540p T2V up to 720p 7-ref `199,512` padded tokens), delivering `-14.7 s` to `-28.5 s` warm speedup at 15 s and `-304 MiB/call` MoE scratch reduction with zero quality change.

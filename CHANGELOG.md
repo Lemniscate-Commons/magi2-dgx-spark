@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.4.1 · Local candidate
+
+Runtime policy consensus and explicit guards survive Python optimization. Each job binds the first image and weight inventory, records host memory and verifies AAC before publication. New public request files reproduce the Tokyo Rain and Rainforge inputs. The numerical schedule stays on profile v1.4. Published timings below belong to earlier revisions.
+
 ## v1.4.0 — 2026-12-31
 
 - **Bit-exact systems upgrades (enabled by default in `--profile v1.4`)**:

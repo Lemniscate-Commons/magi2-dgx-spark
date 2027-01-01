@@ -1,5 +1,9 @@
 # Four-node measurements
 
+## v1.4.1 · Regression procedure
+
+Use the [540p 5 s seed-121 request](../configs/public/tokyo_rain_540p5.json) and the 15-second text inputs beside it. Compare both latent digests against the same preset in the v1.4.0 ledger below. The private guided workloads require the original input bytes. Replacing the six placeholder groups cannot reproduce their hashes. Report the new receipt independently of this baseline.
+
 All measurements below were collected on a four-node NVIDIA DGX Spark (GB10, Blackwell SM 12.1, `aarch64`, 121.63 GiB Linux `MemTotal` / node, dual-port 200 GbE switchless ConnectX-7 ring, 10 GbE `enP7s7` control plane, CUDA 13.0, PyTorch `2.13.0+cu130`, Triton `3.7.1`, Comfy Kitchen `0.2.41` (current file audit), NCCL `2.31.2`). Private prompts, reference portraits, and raw media are excluded; public configs provide sanitized replacement templates.
 
 ---

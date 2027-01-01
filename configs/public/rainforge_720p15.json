@@ -1,0 +1,11 @@
+{
+  "prompt": "Cinematic 9:16 vertical live-action macro and medium-shot film shot on a 50mm anamorphic cinema lens inside an old Kyoto brass-and-iron clockwork workshop at dusk during a heavy summer downpour. No people, no faces, no text, no logos, no watermarks.\n[0.0s-5.0s] Slow dolly past tall timber-framed glass windows streaked with heavy rain toward a warm tungsten-lit oak workbench where a large exposed brass astronomical clock mechanism ticks crisply, fine gears interlocking with glistening oil droplets and crisp specular glints.\n[5.0s-10.0s] Smooth push-in to a tight macro view as a miniature brass hammer strikes a suspended bronze bell chime at 6.5s, sending visible fine water ripples dancing across a shallow black ceramic tea bowl beside the clock while wisps of steam curl upward from a cast-iron kettle.\n[10.0s-15.0s] Gentle upward tilt past slowly rotating copper pendulums toward the rain-lashed windowpane reflecting warm amber workshop light and cool blue twilight street glow outside, maintaining razor-sharp metallic micro-texture and natural optical bokeh.\nAudio: Rich stereo foley and room acoustics — heavy rain drumming steadily on glass and wooden eaves, crisp dry mechanical escapement ticking every half-second, a clear resonant bronze bell chime ring at 6.5s with natural shimmering decay, soft kettle steam hiss, and deep quiet wooden room ambience. No speech, no music.",
+  "image": null,
+  "reference_groups": [],
+  "resolution": "720p",
+  "aspect_ratio": "9:16",
+  "seconds": 15.0,
+  "fps": 12.5,
+  "seed": 121,
+  "enhance_prompt": false
+}

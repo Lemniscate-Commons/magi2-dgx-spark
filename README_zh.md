@@ -1,14 +1,14 @@
-# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.4.0）
+# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.4.1）
 
 [English](README.md) · 简体中文
 
 [![CI](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml/badge.svg)](https://github.com/Lemniscate-Commons/magi2-dgx-spark/actions/workflows/ci.yml) [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB)](pyproject.toml) [![Hardware](https://img.shields.io/badge/DGX%20Spark-GB10%20SM121-467A18)](docs/ARCHITECTURE.md) [![Repo code](https://img.shields.io/badge/Repo%20code-Apache--2.0-235789)](LICENSE) [![MAGI materials](https://img.shields.io/badge/MAGI%20materials-Community%20v1.0-AC5517)](THIRD_PARTY_LICENSES.md)
 
-在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻（`69.24 GiB/机`）、四机 0 新增换出页、0 字节显存泄漏、全回执可核验**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p 15 秒七图 `26 分 12.56 秒`（Quality）/ `19 分 56.90 秒`（Draft）** 稳定生成。
+下列速度和驻留记录均来自 v1.4.0 实测。在四台通过 200 GbE ConnectX-7 无交换机环路互联的 NVIDIA DGX Spark（GB10，Blackwell SM 12.1，每机 128 GB 统一内存）上，以**单进程三阶段常驻（`69.24 GiB/机`）、四机 0 新增换出页、0 字节显存泄漏、全回执可核验**的方式运行 SandAI 的 **482B**（约 `27B` 激活、40 层、`64 Q / 8 KV` GQA、`16 MoE 头 × 256 专家 top-8`）**MAGI-2** 音视频扩散大模型，实现 **原生 720p 15 秒七图 `26 分 12.56 秒`（Quality）/ `19 分 56.90 秒`（Draft）** 稳定生成。
 
 > **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 
-## 预设选择（`v1.4.0`）
+## 预设选择（`v1.4.1`）
 
 `v1.4.0` 采用正交双开关：引擎栈（`--profile v1.4`，默认）与采样日程预设（`--preset quality|draft`，默认 `quality`）。两档均开启三项**经 8/8 密码学 0 位差实证**的零损系统优化——异步 **BF16 Local-Q**（`runtime/local_q.py`）、**按接收卡排布的 QK/门控通信**（`qk96.py` / `cx7_ring.py`）以及 **P1-05 惰性 INT8 MoE 缓冲分配**（`int8_moe.py`，单次调用省 `304 MiB`），同时坚持原生 `30%` Path 1A 稀疏注意力、受保护 SM121 INT8 MoE（两档均执行 `<= 200,000` 填充 token 硬上限）、混合 BF16 卷积 SP-4 VAE 与三阶段锁步 UMA 卫生。
 
@@ -54,7 +54,7 @@
 | **720p 七图五造型** | 199,509 | 27 分 31.78 秒 | **26 分 41.02 秒** | **-50.76 秒 (-3.07%)** | `29.65 / 1,522.21 / 49.17` |
 
 - **720p 同输入对照 `v1.2.0`**：固定四镜小脸均值 `0.6481 → 0.6521`（`+0.0040`），四处转场零移帧，原始 PCM 余弦 `0.99695`，起音 F1 `0.99237`，同潜变量混合 VAE 对 FP32 实测 `55.08 dB`（`MAE 0.197/255`）。
-- **档位回退**：默认 `--profile v1.3`（`--moe-precision int8 --vae-dtype bf16_conv`）。加 `--profile v1.2` 回退 W4A16 MoE + FP32 VAE，加 `--profile v1.1` 或 `--profile v1.0` 恢复历史配置。逐镜细节与限制见[实测数据](docs/BENCHMARKS.md)与[误差账本](docs/ERROR_BUDGET.md)。
+- **档位回退**：默认 `--profile v1.4`（`--moe-precision int8 --vae-dtype bf16_conv`）。加 `--profile v1.2` 回退 W4A16 MoE + FP32 VAE，加 `--profile v1.1` 或 `--profile v1.0` 恢复历史配置。逐镜细节与限制见[实测数据](docs/BENCHMARKS.md)与[误差账本](docs/ERROR_BUDGET.md)。
 
 ## v1.2.0 · 四机常驻生成时间
 
@@ -155,6 +155,13 @@ bash scripts/setup_upstream.sh --instructions
 
 运行前请另行对照官方 Hugging Face 摘要校验第 41 号分片（不在 40 分片摘要子集内）与 `ear_vae_44k.pyt`（上游 `ear_vae.py` 以 `weights_only=False` 加载）。此外完整 TP-4 分发会调用 `qwen_pack.py`，需安装含 `transformers` 的 `[runtime]` 依赖组（仅 `[quant]` 不足）。
 
+| 变量 | 用途 |
+|---|---|
+| `MAGI2_UPSTREAM_DIR` | 独立的 SandAI 源码目录，提交 `7d76568cc97cae2c9788b4173a9a31cbf7e2f91c` |
+| `MAGI2_SOURCE_DIR` | 完整源权重目录，含 `base/`、`text_encoder/`、`vae/`、`ear_vae/` |
+| `MAGI2_MODEL_DIR` | 本机的 `ep4_ready/rankN/`、VAE 与音频权重 |
+| `MAGI2_RUN_DIR` | 运行回执、内存采样、计时与成片 |
+
 在各机用 `MAGI2_NCCL_LIBRARY` 指定 NCCL 2.31.2 的绝对路径。启动器核对实际加载的符号来源及版本。先用 `rdma link` 核对默认双 HCA 模板，只有硬件匹配时才使用注释中的四 HCA 示例。私网配置不纳入版本控制。`MAGI2_CACHE_ROOT` 分离每个 rank 的 CUDA 和 Triton 编译缓存。建议使用 `PYTORCH_ALLOC_CONF=backend:native`，启动器拒绝冲突的分配器别名及可扩展内存段。依赖报告会列出重复的安装元数据。实测环境虽留有 0.2.31 旧记录，Comfy Kitchen 生效文件与 0.2.41 的清单一致。
 
 ### 2. 安装环境并运行便携自检
@@ -185,30 +192,34 @@ bash scripts/run_node.sh "$MAGI2_RANK" cpu
 bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET/IB 通信
 ```
 
-### 4. 启动 v1.4 单进程常驻原生 720p（或 540p）推理
+### 4. 原生生成与音频交付
 
-在 rank 0 准备自备首帧图片（如 `inputs/sample-portrait.png`），四台主机同时运行：
+当前候选 v1.4.1 默认使用 v1.4 quality。四机使用同一条命令。首个公开示例读取种子 121 的 [Tokyo Rain](configs/public/tokyo_rain_540p5.json)，无需私人素材。下方图生示例需在 0 秩准备 `inputs/sample-portrait.png`。[六组参考示例](configs/six_groups.example.json) 只提供路径结构。
+
+建议开启 `--loudnorm`。关闭时原声真峰超过 0 dBTP 会警告，编码可能削波。短于 3 秒按峰值约束线性增益，长片依次尝试 −14、−16、−18 LUFS，回读真峰须 ≤ −1.5 dBTP。静音单列。四秩终检通过后才发布 MP4。原始 PCM、裁齐 PCM 与交付文件各自校验。
 
 ```bash
+bash scripts/run_unified.sh --run-id tokyo5 --profile v1.4 --preset quality --config configs/public/tokyo_rain_540p5.json --loudnorm
+
 # 预演检查（校验 profile、preset 与生效调度，不初始化 CUDA）：
 bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
-    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png --dry-run
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm --dry-run
 
 # 四机原生 720p 15 秒正式成片（v1.4 默认 quality：Euler-16 + BF16 Local-Q + Peer-QK + P1-05 INT8 MoE + 混合 VAE）：
 bash scripts/run_unified.sh --run-id demo720 --profile v1.4 --preset quality \
-    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm
 
 # 四机原生 720p 15 秒高速预览（draft：配对 UniPC2-10，七图 19 分 57 秒 / 文生 16 分 05 秒，见上方权衡说明）：
 bash scripts/run_unified.sh --run-id demo720_draft --profile v1.4 --preset draft \
-    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --image inputs/sample-portrait.png
+    --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm
 
 # 回退 W4A16 MoE + FP32 VAE（或序列超过 200,000 填充 token 时）：
 bash scripts/run_unified.sh --run-id demo720_v12 --profile v1.2 --resolution 720p --aspect 9:16 --seconds 15 --fps 12.5 \
-    --image inputs/sample-portrait.png
+    --config configs/sample_720p_i2av.example.json --image inputs/sample-portrait.png --loudnorm
 
 # 四机 540p 15 秒实跑（纯文本 quality 8 分 20 秒 / draft 6 分 24 秒）：
 bash scripts/run_unified.sh --run-id demo540 --profile v1.4 --preset draft --resolution 540p --aspect 9:16 \
-    --seconds 15 --fps 12.5 --config configs/sample_540p_i2av.example.json --image inputs/sample-portrait.png
+    --seconds 15 --fps 12.5 --config configs/public/tokyo_rain_540p15.json --loudnorm
 ```
 
 原三进程分阶段参考脚本仍保留在 `scripts/run_benchmark_540p.sh --run-id demo540`。
@@ -218,11 +229,13 @@ bash scripts/run_unified.sh --run-id demo540 --profile v1.4 --preset draft --res
 复制[队列示例](configs/jobs.example.json)，在 rank 0 准备媒体，四台机器传入相同队列和未使用过的运行编号，输出在 `MAGI2_RUN_DIR/<run-id>/<id>` 下。
 
 ```bash
-bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --dry-run
-bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --save-artifacts
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --loudnorm --dry-run
+bash scripts/run_unified.sh --run-id pair --jobs configs/jobs.example.json --loudnorm --save-artifacts
 ```
 
 每项可写入完整参数，或用 `{"id":"shot","config":"request.json"}` 引用独立文件。纯文本任务用 `"image":null` 和 `"reference_groups":[]`，不固定首帧。参考组可为图片、音频、视频或配对音视频，数量仍受上游模型限制。保留原始提示词。若前两张图并非身份参考，可加 `--no-protect-id-refs`。用 `--geometry 512 896 65` 指定宽、高及准确帧数，宽高须为 16 的倍数。用 `--steps N` 或 `--step-schedule 1 0.8 0.45 0` 指定步数或严格递减的未平移时间序列。命令行覆盖项作用于整个队列。短日程需另做画质验证。`--save-artifacts` 还会保存原始条件和未压缩数组，建议保存在仓库外。
+
+准确帧数与秒数同时指定时必须相符。指定 65 帧、12.5 fps 时应移除秒数字段或设为 5.2。 `--exact-steps` 仅控制稠密 Sage，仍受尾步覆盖影响，稀疏注意力与 MagCache 单独设置。正式核验使用独立保管的 `--weight-manifest` 和 `--weight-sha256`，格式见[架构说明](docs/ARCHITECTURE.md)。
 
 ## 文档导航
 

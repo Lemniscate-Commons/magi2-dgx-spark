@@ -1,5 +1,15 @@
 # MAGI-2 four-node architecture
 
+## v1.4.1 · Current runtime
+
+Freeze the launch policy before loading. The four workers compare the queues and the weight manifest digest. Supply a separate JSON manifest with schema 1 and a `ranks` object keyed by strings 0 through 3. Each entry maps every relative path listed by `provenance.expected_files` to its lowercase SHA-256. Pin the JSON bytes independently. The default location is `ep4_ready/weights-v1.json`. A local layer manifest alone leaves the whole-model digest unset and cannot qualify a seal.
+
+Stage A crops from the same snapshot used for encoding. Stage C retains raw and aligned PCM with `--save-artifacts`, applies stereo compression and a latency-compensated limiter on long calibrated clips, then reads AAC back before publication. Each worker votes on recoverable writes and decoder assembly. The cold-to-idle host budget allows 5 GiB for libraries, tokenizer and arenas. Pinned allocations cannot grow. A rank must itself have low free memory and reusable slack to request a collective trim.
+
+`config_sha256` retains the legacy schedule fingerprint. Generation, execution policy and delivery use separate digests. Run `magi2_gb10.runtime.issuer` on gathered artifacts, retain its hash separately and pass it to the read-only `magi2_gb10.runtime.receipt` CLI. Both require the commit and manifest pins. The launcher supplies `launch.json` with run_id, commit, four exit_codes and weight_manifest_sha256. Verification requires PyAV and the runtime dependencies.
+
+### Historical implementations
+
 ## v1.3 protected INT8 MoE, mixed BF16-conv SP-4 VAE & lockstep UMA hygiene
 
 `v1.3` keeps the `v1.2` single-process resident model (`69.24 GiB/rank`), `FlatShards` dense weight sharding, and attention schedule unchanged, while adding three production runtime modules without monkey-patching:

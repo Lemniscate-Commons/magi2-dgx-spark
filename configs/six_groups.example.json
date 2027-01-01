@@ -1,0 +1,29 @@
+{
+  "prompt": "A workshop in the rain. Follow the subjects in reference order.",
+  "resolution": "540p",
+  "seconds": 5,
+  "fps": 12.5,
+  "aspect_ratio": "9:16",
+  "seed": 121,
+  "image": "inputs/anchor.png",
+  "reference_groups": [
+    {
+      "image_path": "inputs/reference-1.png"
+    },
+    {
+      "image_path": "inputs/reference-2.png"
+    },
+    {
+      "image_path": "inputs/reference-3.png"
+    },
+    {
+      "image_path": "inputs/reference-4.png"
+    },
+    {
+      "image_path": "inputs/reference-5.png"
+    },
+    {
+      "image_path": "inputs/reference-6.png"
+    }
+  ]
+}
