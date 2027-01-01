@@ -1,9 +1,9 @@
-# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.4.1）
+# 在 NVIDIA DGX Spark (GB10) 上运行 MAGI-2（`magi2-dgx-spark` v1.5.0）
 
 [English](README.md) · 简体中文
 
-**当前为 1.5.0.dev0 开发分支，已发布基线仍为 v1.4.1。**
-新增[条件缓存](docs/STAGE_A_CACHE.md)、[可撤销单镜重抽](docs/HARD_CUTS.md)、
+**v1.5.0** 在保持 v1.4.1 数值引擎逐字节不变（求解器、路由、GPU 核与 CX7 拓扑零改动）的基础上，新增生产工作流与全链路公开核验：
+[条件缓存](docs/STAGE_A_CACHE.md)、[可撤销单镜重抽](docs/HARD_CUTS.md)、
 [严格 30 秒交付与中文提示词工作流](docs/EXACT_DELIVERY.md)、
 [构图预览、人工取消和量化恢复](docs/DIRECTOR.md)。
 
@@ -16,7 +16,7 @@
 
 > **严格许可边界。** [Apache-2.0](LICENSE) **仅适用于**本仓库原创代码及 `stage_c_sp4_decode.py` 中基于 Apache-2.0 Wan2.2 VAE 的空间分条适配（上游署名完整保留在 [NOTICE](NOTICE)）。[SandAI 上游源码](https://github.com/SandAI-org/MAGI-2)（`7d76568`）与[模型权重](https://huggingface.co/sand-ai/MAGI-2)须另行取得并遵守 [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE)。任何商业用途（含营利性机构内部评估）均须另行获取 SandAI 书面商业许可。本仓库不含任何 MAGI 许可源码、模型权重、量化分片或私有肖像媒体。详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 
-## 预设选择（`v1.4.1`）
+## 预设选择（`v1.5.0`）
 
 `v1.4.0` 采用正交双开关：引擎栈（`--profile v1.4`，默认）与采样日程预设（`--preset quality|draft`，默认 `quality`）。两档均开启三项**经 8/8 密码学 0 位差实证**的零损系统优化——异步 **BF16 Local-Q**（`runtime/local_q.py`）、**按接收卡排布的 QK/门控通信**（`qk96.py` / `cx7_ring.py`）以及 **P1-05 惰性 INT8 MoE 缓冲分配**（`int8_moe.py`，单次调用省 `304 MiB`），同时坚持原生 `30%` Path 1A 稀疏注意力、受保护 SM121 INT8 MoE（两档均执行 `<= 200,000` 填充 token 硬上限）、混合 BF16 卷积 SP-4 VAE 与三阶段锁步 UMA 卫生。
 
@@ -161,7 +161,7 @@ source scripts/env.sh
 bash scripts/setup_upstream.sh --instructions
 ```
 
-源清单已固定 69 个文件的大小与 SHA-256，覆盖第 41 号分片、文本编码器原件与编解码权重。分发前请在可信来源上做深度审计。上游 EAR 使用 `weights_only=False` 反序列化，TP-4 分发还需安装含 Transformers 的 `runtime` 依赖组和 `quant` 依赖组。
+源清单已固定 69 个文件的大小与 SHA-256（由本地分发主机算得，覆盖第 41 号分片、文本编码器原件与编解码权重）。分发前请对照上游官方摘要核验原始下载件，并在可信来源上做深度审计。上游 EAR 使用 `weights_only=False` 反序列化，TP-4 分发还需安装含 Transformers 的 `runtime` 依赖组和 `quant` 依赖组。
 
 | 变量 | 用途 |
 |---|---|
@@ -202,7 +202,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET
 
 ### 4. 原生生成与音频交付
 
-`v1.4.1` 默认使用 v1.4 quality。四机使用同一条命令。首个公开示例读取种子 121 的 [Tokyo Rain](configs/public/tokyo_rain_540p5.json)，无需私人素材。下方图生示例需在 0 秩准备 `inputs/sample-portrait.png`。[六组参考示例](configs/six_groups.example.json) 只提供路径结构。
+`v1.5.0` 默认使用 `--profile v1.4 --preset quality`。四机使用同一条命令。首个公开示例读取种子 121 的 [Tokyo Rain](configs/public/tokyo_rain_540p5.json)，无需私人素材。下方图生示例需在 0 秩准备 `inputs/sample-portrait.png`。[六组参考示例](configs/six_groups.example.json) 只提供路径结构。
 
 建议开启 `--loudnorm`。关闭时原声真峰超过 0 dBTP 会警告，编码可能削波。短于 3 秒按峰值约束线性增益，长片依次尝试 −14、−16、−18 LUFS，回读真峰须 ≤ −1.5 dBTP。静音单列。四秩终检通过后才发布 MP4。原始 PCM、裁齐 PCM 与交付文件各自校验。
 

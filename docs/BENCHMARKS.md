@@ -307,5 +307,7 @@ On GB10 (`273 GB/s` UMA), dynamic activation quantization and padding overhead m
 - **No 1080p or 15 s @ 25 fps Result**: Sequences above `200,000` padded tokens are rejected pre-Stage-B under the default `v1.4` Quality and optional Draft protected INT8 MoE presets (fallback to `--profile v1.2` / `--moe-precision w4a16` supports up to `262,144` valid tokens, though sequences above `200k` tokens have not yet been validated end-to-end).
 
 The published warm measurements above belong to their stated release trees.
-Treat `1.5.0.dev0` as development work. Report cache hits, preview overhead
-and cancelled jobs separately when comparing warm runs.
+For `v1.5.0`, the core numerical engine and Tier-0 kernels remain identical to
+`v1.4.1` (bit-exact latent/RGB/PCM/MP4 parity verified on the public 540p 5 s
+Tokyo Rain anchor). Report cache hits, preview overhead and cancelled jobs
+separately when comparing warm runs.

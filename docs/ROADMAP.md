@@ -1,12 +1,13 @@
 # Roadmap & Research Boundaries (`magi2-4xgb10`)
 
-## v1.5.0.dev0 · local development
+## v1.5.0 · Released (2027-01-01)
 
-This branch adds bounded conditioning reuse, reversible single-shot hard cuts,
-multi-take review, a 30.000 s two-clip join, Chinese briefs, optional composition
-previews and manual cancellation. It also adds public receipt collection and
-staging checks. Release requires independent review, further live evidence
-and human playback approval.
+`v1.5.0` ships bounded Stage-A conditioning reuse, reversible single-shot hard cuts,
+multi-take side-by-side review, a strict 30.000 s two-clip join, Chinese prompt
+preflight and public examples, optional composition previews, rank-symmetric manual
+cancellation, and public four-rank receipt collection and staging checks—while keeping
+the v1.4.1 numerical engine and Tier-0 kernels unchanged (verified on four GB10 nodes
+with independent cross-family review and human playback sign-off).
 
 Future v1.5.1 work may address workflow and verification defects. New sampling
 or attention algorithms require separate evidence for v1.6 or later. Continuous

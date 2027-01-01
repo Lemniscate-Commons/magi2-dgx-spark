@@ -72,6 +72,7 @@ magi2-reroll review --master "$MASTER" --master-pin "$MASTER_PIN" \
 Review accepts two through four verified splices for the same writeback window.
 It writes `contact.png`, `review.mp4` with master audio, and `review.json`.
 Columns follow argument order after the master. For entry, first motion and
-exit, compare RGB mean absolute difference and CIE76 ΔE in D65 Lab against
-the master at those boundaries. A large change can be a deliberate hard cut.
+exit, each track reports its own adjacent-frame RGB mean absolute difference
+and CIE76 ΔE in D65 Lab at those boundaries so you can compare them side by
+side against the master's seam metrics. A large change can be a deliberate hard cut.
 Watch and listen at playback speed before accepting a take.

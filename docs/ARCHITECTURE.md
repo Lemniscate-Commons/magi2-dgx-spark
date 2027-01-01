@@ -1,6 +1,6 @@
 # MAGI-2 four-node architecture
 
-## v1.5.0.dev0 · development on the v1.4.1 baseline
+## v1.5.0 · Public verification & production workflow on the v1.4.1 baseline
 
 Freeze the launch policy before loading. The four workers compare the queues and the weight manifest digest. Supply a separate JSON manifest with schema 1 and a `ranks` object keyed by strings 0 through 3. Each entry maps every relative path listed by `provenance.expected_files` to its lowercase SHA-256. Pin the JSON bytes independently. The default location is `ep4_ready/weights-v1.json`. A local layer manifest alone leaves the whole-model digest unset and cannot qualify a seal.
 

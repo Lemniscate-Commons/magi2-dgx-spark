@@ -120,7 +120,7 @@ When testing any new kernel or schedule change, test **same-trajectory levers be
 - **Observation**: At 15 s 720p, MAGI-2's joint audio head can occasionally synthesize rhythmic vocal-like phrasing even when instrumental audio or late-clip silence is requested, and final frames can fade near black.
 - **Mitigation**: Validate both native RGB and float PCM streams directly (`--raw` in Stage C or inspect pre-mux outputs) rather than assuming prompt-specified silence or instrumental-only behavior.
 
-## Development workflow checks
+## v1.5.0 workflow & delivery checks
 
 For new `1.5-bt709` receipts, require four agreeing rank schedules and
 identities, complete final video duration, 1,024-sample AAC cadence with

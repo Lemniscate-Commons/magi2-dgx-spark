@@ -1,26 +1,52 @@
 # Changelog
 
-## v1.5.0.dev0 (unreleased)
+## v1.5.0 — 2027-01-01
 
-* Added a public four-rank launcher, binary-safe receipt collection, runtime
-  inventories and validation of cross-rank schedules and final stream cadence.
-* Pinned source shards and codecs, checked encoder assets, hardened split
-  recovery and retained self-test failures under optimized Python.
-* Added explicit reroll audio policy, preflight checks, seam MAD and CIE76,
-  side-by-side review and a second independent Chinese example.
-* Preserved preview aspect ratio and propagated cleanup failures. Manual
-  cancellation now checks before each new encode.
-
-* Added an opt-in, bounded Stage-A cache, pinned hard-cut rerolls, independent rollback,
-  a strict 30-second two-clip join and a Chinese prompt preflight.
-* Added optional composition thumbnails and a manual, rank-symmetric queue stop.
-  The update also measures protected INT8 routing and the individual Path A phases.
-* New media receipts explicitly convert the tagged BT.709 matrix. The read-only
-  verification path for pinned 1.4.1 receipts retains its historical conversion.
-* Quantization checks every expert in new packs and verifies complete layer seals
-  on resume. Existing sampled audits remain historical. No weights are distributed.
-* The numerical engine remains on profile v1.4. No change to the solver, routing
-  arithmetic, GPU kernels or communication topology.
+* Added a public four-rank launcher, binary-safe receipt collection (`magi2-collect` /
+  `magi2-issue`), runtime inventories (119/117/117/117 with read-only compatibility for
+  legacy 120/118/118/118 inventories containing only `dense_0_1_38_39_mxfp8.safetensors`),
+  and validation of cross-rank schedules, video end duration, and final AAC 1024-sample cadence.
+* Pinned 69 source shards and codecs (`quant/manifest.json`), checked encoder assets,
+  hardened split recovery and durable publishing, and retained self-test failures under
+  optimized Python (`-O`).
+* Added explicit reroll audio policy (`--audio-policy`), preflight asset checks, per-track
+  seam RGB MAD and CIE76 ΔE metrics, side-by-side review (`magi2-reroll review`), and a
+  second independent Chinese prompt example (`configs/public/zh_lantern_alley_540p5.json`).
+* Preserved preview aspect ratio, released CUDA preview allocations and page cache, checked
+  manual cancellation before each new Stage-A encode, and propagated cleanup failures.
+* Added an opt-in, bounded Stage-A cache (`--cond-cache-dir`), pinned hard-cut rerolls
+  (`magi2-reroll`), independent rollback, a strict 30.000 s two-clip join (`magi2-join`),
+  and a Chinese prompt preflight linter (`magi2-lint`).
+* Added optional composition thumbnails (`--preview-vae`), manual rank-symmetric queue
+  cancellation (`--cancel-file`), and F10 timing breakdowns for protected INT8 routing and
+  individual Path A phases.
+* New `1.5-bt709` media receipts explicitly decode using the tagged BT.709 matrix. The
+  read-only verification path for pinned `1.4.1` receipts retains its historical conversion.
+* Quantization checks every expert in new packs and verifies complete layer seals on resume.
+  Existing sampled audits remain historical. No weights are distributed.
+* The numerical engine remains on profile v1.4. No change to the solver, routing arithmetic,
+  GPU kernels, or communication topology (bit-exact latent/RGB/PCM/MP4 parity verified against
+  `v1.4.1`).
+* **CLI & operational behavior changes**: `magi2-reroll` now requires an explicit
+  `--audio-policy` (`keep_master` or `crossfade_window`); `--aspect` accepts only the
+  supported aspect ratios; `scripts/run_unified.sh` requires a clean git checkout (or a
+  `git archive` export with `revision.txt`), `git` on each node, and a fresh rank-local
+  output directory.
+* **Known limitations & verification boundaries**:
+  * Hard-cut rerolls do not guarantee continuous motion across boundaries; inspect seam
+    metrics and review motion and audio at playback speed (human sign-off selected Seed 3031
+    on the 15 s white-dress review set).
+  * 30.000 s two-clip joins preserve source audio dynamics and warn on `±1.5 LU` boundary
+    jumps; large cross-shot loudness transitions (such as the `-9.4 LU` lighthouse join sample)
+    require human listening review and source matching.
+  * Strict byte-exact L5 AAC decode verification is bound to the issuing media stack
+    (validated 3/3 on Linux AArch64 with FFmpeg `7.0.2` and PyAV `16.0.1`; cross-platform
+    decoders such as Windows AMD64 FFmpeg `9.0.2` / PyAV `19.1.0` match 60/60 raw file hashes
+    and identical LUFS/dBTP/LRA readouts but differ by `~1.8e-7` AAC float rounding).
+  * Historical masters whose MP4 `stts` table drifts off the 1024-sample AAC grid are rejected
+    by the stricter L5 cadence check and require an isolated retimed derived copy.
+  * The 69 source pins in `quant/manifest.json` were computed on a local GB10 staging host;
+    cross-verify raw upstream downloads against official digests before trusting a staging tree.
 
 ## v1.4.1 — 2027-01-01
 

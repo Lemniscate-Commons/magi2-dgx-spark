@@ -1,10 +1,10 @@
-# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.4.1)
+# MAGI-2 on NVIDIA DGX Spark (`magi2-dgx-spark` v1.5.0)
 
 English · [简体中文](README_zh.md)
 
-**Development branch, 1.5.0.dev0.** The published baseline remains v1.4.1.
-See [conditioning reuse](docs/STAGE_A_CACHE.md), [reversible shots](docs/HARD_CUTS.md),
-[30-second delivery and Chinese prompts](docs/EXACT_DELIVERY.md) and
+**v1.5.0** keeps the bit-exact v1.4.1 numerical engine (no solver, routing, kernel, or CX7 topology changes) and adds production workflow and public verification tooling:
+[conditioning reuse](docs/STAGE_A_CACHE.md), [reversible shots](docs/HARD_CUTS.md),
+[30-second delivery and Chinese prompts](docs/EXACT_DELIVERY.md), and
 [preview, cancellation and pack recovery](docs/DIRECTOR.md).
 
 Use [public receipt collection](docs/ARCHITECTURE.md#public-receipts) for single
@@ -19,7 +19,7 @@ The performance and residency figures in this introduction come from v1.4.0. Run
 
 > **Strict License Boundary.** [Apache-2.0](LICENSE) applies **only** to the original code authored in this repository and the Apache-2.0 Wan2.2 VAE spatial adaptation in `stage_c_sp4_decode.py` (with preserved upstream notices in [NOTICE](NOTICE)). Obtain [SandAI’s code](https://github.com/SandAI-org/MAGI-2) (`7d76568`) and [weights](https://huggingface.co/sand-ai/MAGI-2) separately under the [MAGI Model Community License Agreement v1.0](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b4173a9a31cbf7e2f91c/LICENSE). Commercial use of MAGI materials (including internal evaluation by for-profit organizations) requires a separate written license from SandAI. No MAGI-licensed source files, weights, quantized shards, or private media are bundled here. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
-## Choose a Preset (`v1.4.1`)
+## Choose a Preset (`v1.5.0`)
 
 `v1.4.0` separates the engine stack (`--profile v1.4`, default) from the sampling schedule (`--preset quality|draft`, default `quality`). Both presets enable three **bit-identical** systems upgrades—async **BF16 Local-Q** (`runtime/local_q.py`), **peer-major QK/gate Ulysses layout** (`qk96.py` / `cx7_ring.py`), and **P1-05 lazy INT8 MoE scratch allocation** (`int8_moe.py`, `-304 MiB` peak/call)—while retaining `30%` Path 1A sparse attention, protected SM121 INT8 MoE (`<= 200,000` padded tokens on both presets), mixed BF16-conv SP-4 VAE, and lockstep UMA hygiene.
 
@@ -166,7 +166,7 @@ source scripts/env.sh
 bash scripts/setup_upstream.sh --instructions
 ```
 
-The bundled source manifest pins 69 files including shard 41, raw text encoder files and codec weights. Run a deep audit on trusted sources before staging. EAR uses upstream deserialization with `weights_only=False`. TP-4 staging needs the `runtime` extra for Transformers as well as `quant`.
+The bundled source manifest pins 69 files (computed on a local staging host, including shard 41, raw text encoder files and codec weights). Cross-verify raw downloads against official upstream digests and run a deep audit on trusted sources before staging. EAR uses upstream deserialization with `weights_only=False`. TP-4 staging needs the `runtime` extra for Transformers as well as `quant`.
 
 | Variable | Purpose |
 |---|---|
@@ -207,7 +207,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks;
 
 ### 4. Native generation and audio delivery
 
-`v1.4.1` defaults to v1.4 quality. Run each command on all four hosts. The public [Tokyo Rain](configs/public/tokyo_rain_540p5.json) example uses seed 121 and no reference assets. For image conditioning, supply `inputs/sample-portrait.png` on rank 0. The [six-group example](configs/six_groups.example.json) contains placeholders only.
+`v1.5.0` defaults to `--profile v1.4 --preset quality`. Run each command on all four hosts. The public [Tokyo Rain](configs/public/tokyo_rain_540p5.json) example uses seed 121 and no reference assets. For image conditioning, supply `inputs/sample-portrait.png` on rank 0. The [six-group example](configs/six_groups.example.json) contains placeholders only.
 
 Use `--loudnorm` to prevent clipping. With it disabled, peaks above 0 dBTP trigger a warning. Clips below three seconds use peak-constrained linear gain. Longer clips try −14, −16 and −18 LUFS with an AAC readback ceiling of −1.5 dBTP. Silence has a separate status. Raw PCM, aligned PCM and the final file have distinct checks. Publication waits for all four ranks.
 
