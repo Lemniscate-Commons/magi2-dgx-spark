@@ -784,7 +784,9 @@ class ResidentRun:
                 frozen.reference_groups = d.pipe.parse_groups(json.dumps(fixed["reference_groups"]))
                 blob = store.get(key)
                 cached = cc.deserialize(self.torch, blob, req) if blob is not None else None
-                return frozen, key, store, cached
+                from magi2_gb10.runtime.midclip_reroll import request_id
+
+                return frozen, key, store, cached, request_id(fixed)
 
             row = self.primary(lookup, "Condition cache read or validation failed")
             hit = [row is not None and row[3] is not None]
@@ -849,6 +851,7 @@ class ResidentRun:
             )
             if row:
                 stats["cache_key"] = row[1]
+                stats["reroll_request_sha256"] = row[4]
                 if status == "miss":
                     stats["cache_write"] = row[2].put(row[1], serialize(self.torch, pkg))
             _save_json(out / "stage_a.json", stats)
