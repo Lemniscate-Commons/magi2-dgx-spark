@@ -51,13 +51,19 @@ def request_id(spec):
 
 
 def verify_bytes(parent, actual, child, start, end, stride, expected_pcm, pcm):
-    a, b, c = (memoryview(x).cast("B") for x in (parent, actual, child))
+    def logical_bytes(x):
+        # Raw stereo may be a transposed channel-major view. Keep the samples
+        # bitwise intact, including signed zero, in frame / sample index order.
+        view = memoryview(x)
+        return view.cast("B") if view.c_contiguous else memoryview(view.tobytes(order="C"))
+
+    a, b, c = (logical_bytes(x) for x in (parent, actual, child))
     require(stride > 0 and len(a) == len(b) and len(a) % stride == 0
             and 0 <= start < end <= len(a) // stride, "RGB extent")
     left, right = start * stride, end * stride
     require(a[:left] == b[:left] and a[right:] == b[right:], "Changed RGB outside shot")
     require(b[left:right] == c[:right-left], "Wrong child pixels")
-    require(memoryview(expected_pcm).cast("B") == memoryview(pcm).cast("B"), "Changed PCM sample")
+    require(logical_bytes(expected_pcm) == logical_bytes(pcm), "Changed PCM sample")
 
 
 def recovery(master):

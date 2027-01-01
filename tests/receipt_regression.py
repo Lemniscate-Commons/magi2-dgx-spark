@@ -180,6 +180,18 @@ class Negative(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect_video(self.root / "short.mp4", rgb, 12.5, len(short_pcm))
 
+    def test_21_channel_major_original_pcm(self):
+        from magi2_gb10.runtime.midclip_reroll import verify_bytes
+
+        stereo = np.arange(2 * 8192, dtype=np.float32).reshape(2, -1).T
+        self.assertTrue(stereo.flags.f_contiguous and not stereo.flags.c_contiguous)
+        saved = stereo.copy(order="F")
+        rgb = np.zeros((7, 2, 2, 3), dtype=np.uint8)
+        verify_bytes(rgb, rgb, rgb[1:], 1, 6, rgb[0].nbytes, stereo, saved)
+        saved.view("uint32")[-1, 1] ^= 1
+        with self.assertRaisesRegex(ValueError, "PCM"):
+            verify_bytes(rgb, rgb, rgb[1:], 1, 6, rgb[0].nbytes, stereo, saved)
+
     def test_20_short_term_meter_and_aac_ticks(self):
         from magi2_gb10.runtime.exact_delivery import _short_term, audio_packets
 

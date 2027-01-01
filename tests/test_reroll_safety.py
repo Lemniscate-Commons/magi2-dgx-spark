@@ -42,6 +42,18 @@ class RerollTests(TestCase):
         with self.assertRaises(ValueError):
             self.edit.verify_bytes(rgb, x, take[:29], 3, 13, 3, pcm, pcm)
 
+    def test_strided_channel_and_last_sample(self):
+        # A non-C-contiguous stream exercises the same buffer protocol as
+        # channel-major model PCM. Compare samples in logical playback order.
+        interleaved = bytearray(range(32))
+        pcm = memoryview(interleaved)[1::2]
+        take = bytes(41)
+        self.edit.verify_bytes(bytes(60), bytes(60), take, 1, 38, 1, pcm, bytes(pcm))
+        expected = bytes(pcm)
+        interleaved[-1] ^= 1
+        with self.assertRaisesRegex(ValueError, "PCM"):
+            self.edit.verify_bytes(bytes(60), bytes(60), take, 1, 38, 1, expected, pcm)
+
     def test_rollback_pin_and_immutable_parent(self):
         with TemporaryDirectory() as temp:
             tmp = Path(temp)
