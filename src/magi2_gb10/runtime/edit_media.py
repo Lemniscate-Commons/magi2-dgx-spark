@@ -69,6 +69,12 @@ def publish(out, *parents):
                     os.fsync(f.fileno())
         independent(out, *parents)
         work.rename(out)
+        if os.name == "posix":
+            fd = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 def array(path):

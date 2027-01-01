@@ -1,4 +1,4 @@
-"""Local size and SHA-256 pins. The original subset omitted shard 41."""
+"""Local size and SHA-256 pins for the model, codecs, config and text encoder."""
 
 import hashlib
 import json

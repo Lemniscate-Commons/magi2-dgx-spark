@@ -11,7 +11,8 @@ import warnings
 
 
 SPAN = re.compile(
-    r"^[\[【]\s*(\d+(?:\.\d+)?)\s*[s秒]?\s*[-–—~至]\s*(\d+(?:\.\d+)?)\s*[s秒]?\s*[\]】]\s*(.+)$",
+    r"^[\[【][ \t]*(\d+(?:\.\d+)?)[ \t]*[s秒]?[ \t]*[-–—~至][ \t]*"
+    r"(\d+(?:\.\d+)?)[ \t]*[s秒]?[ \t]*[\]】][ \t]*([^\r\n]*)\r?$",
     re.M | re.I,
 )
 WORDS = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0002ffff]|[A-Za-z0-9]+(?:['.-][A-Za-z0-9]+)*")
@@ -38,6 +39,10 @@ def units(text, tokenize=None):
 
 
 def lint(job, tokenize=None):
+    if not isinstance(job, dict):
+        raise ValueError("Expected a request object")
+    if "id" in job and (not isinstance(job["id"], str) or not re.fullmatch("[a-zA-Z0-9_-]+", job["id"])):
+        raise ValueError("Expected a path-safe request id")
     prompt = job.get("prompt", "")
     if not isinstance(prompt, str):
         raise ValueError("Expected UTF-8 text")
@@ -65,7 +70,7 @@ def lint(job, tokenize=None):
         if units(action, tokenize) < 4:
             issues.append("action_too_short")
         cursor = Decimal(hi)
-    if cursor != Decimal(str(job.get("seconds", 0))):
+    if cursor != Decimal(str(job.get("seconds", 5.0))):
         issues.append("duration")
     if len(re.findall(r"^(?:Audio|Sound|声音|音效|音频|声场)\s*[:：]", prompt, re.M | re.I)) != 1:
         issues.append("audio_direction")
@@ -87,13 +92,39 @@ def check(jobs, tokenize=None):
     return reports
 
 
+def requests(path):
+    """Resolve queue config paths relative to the queue, matching job_spec.queue."""
+    raw = json.loads(path.read_bytes())
+    queue = isinstance(raw, list) or (isinstance(raw, dict) and "jobs" in raw)
+    rows = raw["jobs"] if queue and isinstance(raw, dict) else raw if queue else [raw]
+    if not isinstance(rows, list):
+        raise ValueError("Expected a jobs list")
+    jobs = []
+    for i, item in enumerate(rows):
+        if isinstance(item, str):
+            item = {"config": item}
+        if not isinstance(item, dict):
+            raise ValueError("Invalid job entry")
+        name = item.get("id", f"job-{i:03d}")
+        if "config" in item:
+            if set(item) - {"config", "id"} or not isinstance(item["config"], str):
+                raise ValueError("A config reference may only override the job id")
+            item = json.loads((path.parent/item["config"]).read_bytes())
+            if not isinstance(item, dict):
+                raise ValueError("Expected request object")
+        jobs.append(dict(item, id=name) if queue else item)
+    return jobs
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("input", type=Path)
+    cli.add_argument("input", nargs="?", type=Path)
+    cli.add_argument("--jobs", type=Path)
     cli.add_argument("--tokenizer-dir", type=Path)
     args = cli.parse_args(argv)
-    raw = json.loads(args.input.read_bytes())
-    jobs = raw.get("jobs", [raw]) if isinstance(raw, dict) else raw
+    if bool(args.input) == bool(args.jobs):
+        cli.error("Provide a config or --jobs PATH")
+    jobs = requests(args.jobs or args.input)
     print(json.dumps(check(jobs, local_tokenizer(args.tokenizer_dir)), indent=2))
 
 

@@ -102,7 +102,8 @@ def seal(l, deep=False, *, source=None, packed=None):
         vals = list(m["audit_" + typ].values())
         require(
             len(vals) == 8
-            and all(math.isfinite(v) and limit <= v <= 1.000001 for v in vals)
+            and all(type(v) in (int, float) and math.isfinite(v) and limit <= v <= 1.000001 for v in vals)
+            and type(m["min_" + typ + "_cos"]) in (int, float)
             and m["min_" + typ + "_cos"] == min(vals),
             p,
         )
@@ -143,25 +144,32 @@ def extract(l):
         f.seek(off + info["data_offsets"][0])
         digest = hashlib.sha256(pre)
         exists = dst.exists()
-        with (
-            tempfile.NamedTemporaryFile(dir=dst.parent, suffix=".tmp", delete=False)
-            if not exists
-            else open(os.devnull, "wb") as w
-        ):
-            w.write(pre)
-            for _ in range(24):
-                buf = f.read(4194304)
-                require(len(buf) == 4194304, "short split read")
-                digest.update(buf)
+        tmp = None
+        try:
+            with (
+                tempfile.NamedTemporaryFile(dir=dst.parent, suffix=".tmp", delete=False)
+                if not exists
+                else open(os.devnull, "wb") as w
+            ):
                 if not exists:
-                    w.write(buf)
+                    tmp = Path(w.name)
+                w.write(pre)
+                for _ in range(24):
+                    buf = f.read(4194304)
+                    require(len(buf) == 4194304, "short split read")
+                    digest.update(buf)
+                    if not exists:
+                        w.write(buf)
+                if not exists:
+                    w.flush()
+                    os.fsync(w.fileno())
+            test = dst if exists else tmp
+            require(sha(test) == digest.hexdigest() and list(header(test)[0]) == [key], test)
             if not exists:
-                w.flush()
-                os.fsync(w.fileno())
-        test = dst if exists else Path(w.name)
-        require(sha(test) == digest.hexdigest() and list(header(test)[0]) == [key], test)
-        if not exists:
-            durable_move(test, dst)
+                durable_move(test, dst)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
     return dict(layer=l, bytes=dst.stat().st_size, sha256=digest.hexdigest(), reused=exists)
 
 
@@ -189,21 +197,42 @@ def schema(r):
     return raw, packed
 
 
+def verify_encoder(deep=True):
+    """Pin the index *and* all of the shards the TP packer will open."""
+    folder = ROOT / "text_encoder"
+    names = {name for name in PINS if name.startswith("text_encoder/")}
+    for name in sorted(names):
+        path = ROOT / name
+        require(path.is_file() and path.stat().st_size == PINS[name][0], name)
+        if deep:
+            verify(path, name)
+    index = json.loads((folder / "model.safetensors.index.json").read_bytes())["weight_map"]
+    shards = {Path(n).name for n in names if n.endswith(".safetensors")}
+    require(len(shards) == 11 and set(index.values()) == shards, "unexpected encoder shards")
+
+
 def audit(deep=True):
-    index = json.loads((ROOT / "base/model.safetensors.index.json").read_text())["weight_map"]
+    if deep:
+        verify(CONFIG, "base/config.json")
+        verify(ROOT / "base/model.safetensors.index.json", "base/model.safetensors.index.json")
+        for src, dst, _ in media():
+            verify(src, dst.relative_to(MODEL).as_posix())
+        if (ROOT / "turbo_vae").is_dir():
+            for key in ("turbo_vae/model.safetensors", "turbo_vae/config.json"):
+                verify(ROOT / key, key)
+        verify_encoder()
+    index = json.loads((ROOT / "base/model.safetensors.index.json").read_bytes())["weight_map"]
     names = {Path(shard(i)).name for i in range(1, 42)}
     require(len(index) == 856 and set(index.values()) == names, "incomplete DiT index")
     for i in range(1, 42):
         path = ROOT / shard(i)
         keys, _ = header(path)
         require(set(keys) == {k for k, v in index.items() if v == path.name}, path)
-        if deep and shard(i) in PINS and i not in range(4, 40):
+        if deep and i not in range(4, 40):
             verify(path, shard(i))
-    if deep:
-        verify(ROOT / "base/audio_latent_stats.safetensors", "base/audio_latent_stats.safetensors")
     for layer_id in LAYERS:
         seal(layer_id, deep)
-    print("41 DiT headers, 36 packed layers. No published digest in this subset for shard 41.")
+    print("41 DiT headers, 36 packed layers.", "Verified source pins." if deep else "Headers only.")
 
 
 def copy(src, dst, digest=None):
@@ -250,8 +279,8 @@ def plan(rank, *, deep=True):
             rel = Path(layer(i)) / name
             yield ROOT / rel, rel, manifest["files"].get(name, {}).get("sha256")
     for name in [shard(i) for i in (1, 2, 3, 40, 41)] + ["base/model.safetensors.index.json"]:
-        yield ROOT / name, Path(name), PINS.get(name, (None, None))[1]
-    yield CONFIG, Path("base/config.json"), None
+        yield ROOT / name, Path(name), PINS[name][1]
+    yield CONFIG, Path("base/config.json"), PINS["base/config.json"][1]
 
 
 def media(rank=0):
@@ -260,16 +289,14 @@ def media(rank=0):
     Wan2.2_VAE.pth is staged on all 4 ranks for SP-4 strip decoding; EAR-VAE,
     audio statistics, and optional TurboVAED stay rank-0-only.
     """
-    yield ROOT / "vae/Wan2.2_VAE.pth", MODEL / "vae/Wan2.2_VAE.pth", PINS.get(
-        "vae/Wan2.2_VAE.pth", (None, None)
-    )[1]
+    yield ROOT / "vae/Wan2.2_VAE.pth", MODEL / "vae/Wan2.2_VAE.pth", PINS["vae/Wan2.2_VAE.pth"][1]
     if rank != 0:
         return
     for name in (
         "base/audio_latent_stats.safetensors",
         "ear_vae/pretrained_weight/ear_vae_44k.pyt",
     ):
-        yield ROOT / name, MODEL / name, PINS.get(name, (None, None))[1]
+        yield ROOT / name, MODEL / name, PINS[name][1]
 
 
 def sidecars(rank):
@@ -279,7 +306,7 @@ def sidecars(rank):
         yield ROOT / rel, MODEL / f"ep4_ready/rank{rank}" / rel, None
     if rank == 0 and (ROOT / "turbo_vae").is_dir():
         for name in ("turbo_vae/config.json", "turbo_vae/model.safetensors"):
-            yield ROOT / name, MODEL / name, PINS.get(name, (None, None))[1]
+            yield ROOT / name, MODEL / name, PINS[name][1]
 
 
 def stage(rank, dry_run):
@@ -289,13 +316,14 @@ def stage(rank, dry_run):
     jobs = [(src, dest / rel, digest) for src, rel, digest in plan(rank, deep=not dry_run)]
     jobs.extend(media(rank))
     jobs.extend(sidecars(rank))
+    verify_encoder(deep=not dry_run)
     for src in sorted(encoder.iterdir()):
         if (
             src.is_file()
             and src.suffix in {".txt", ".json", ".model", ".jinja"}
             and not src.name.endswith(".index.json")
         ):
-            jobs.append((src, tp / src.name, None))
+            jobs.append((src, tp / src.name, PINS["text_encoder/" + src.name][1]))
     require((encoder / "config.json").is_file(), encoder)
     require((encoder / "model.safetensors.index.json").is_file(), encoder)
     needed = QSIZE + sum(src.stat().st_size for src, dst, _ in jobs if not dst.exists())

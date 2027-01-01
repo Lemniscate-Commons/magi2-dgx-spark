@@ -266,9 +266,15 @@ class PortableChecks(unittest.TestCase):
         self.assertEqual(bad, {})
 
     def test_pins(self):
-        self.assertEqual(
-            set(PINS), {stage.shard(i) for i in range(1, 41)} | {"base/audio_latent_stats.safetensors"}
-        )
+        sources = {stage.shard(i) for i in range(1, 42)}
+        sources.update({"base/audio_latent_stats.safetensors", "base/model.safetensors.index.json",
+                        "base/config.json", "vae/Wan2.2_VAE.pth", "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+                        "turbo_vae/config.json", "turbo_vae/model.safetensors"})
+        encoder = {f"model.safetensors-{i:05d}-of-00011.safetensors" for i in range(1, 12)}
+        encoder.update({"config.json", "chat_template.jinja", "generation_config.json", "merges.txt",
+                        "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json",
+                        "preprocessor_config.json", "video_preprocessor_config.json", "vocab.json"})
+        self.assertEqual(set(PINS), sources | {"text_encoder/"+n for n in encoder})
         for size, digest in PINS.values():
             self.assertGreater(size, 0)
             self.assertRegex(digest, "^[0-9a-f]{64}$")

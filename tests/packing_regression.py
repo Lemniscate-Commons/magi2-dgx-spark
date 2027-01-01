@@ -28,6 +28,11 @@ class Coverage(unittest.TestCase):
         with self.assertRaises(ValueError):
             packing.expert_floor(values)
 
+    def test_self_test_detects_corrupt_swizzle(self):
+        with patch.object(packing, "swizzle_128x4", side_effect=lambda x: torch.zeros_like(x)):
+            with self.assertRaisesRegex(ValueError, "swizzle"):
+                packing.self_test()
+
     def test_unsealed_resume_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

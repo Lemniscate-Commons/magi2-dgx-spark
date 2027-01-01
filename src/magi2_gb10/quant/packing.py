@@ -426,8 +426,10 @@ def self_test():
     addr = ((row // 128 * (K // 64) + col // 4) * 32 + row % 32) * 16 + (row // 32 % 4) * 4 + col % 4
     ref = torch.empty(N * G, dtype=torch.int32)
     ref[addr.reshape(-1)] = s_test.reshape(-1)
-    assert torch.equal(sw, ref), "swizzle_128x4 mismatch vs SM121!"
-    assert torch.equal(unswizzle_128x4(sw.reshape(N, G)), s_test), "unswizzle failed!"
+    if not (torch.equal(sw, ref)):
+        raise ValueError("swizzle_128x4 mismatch vs SM121!")
+    if not (torch.equal(unswizzle_128x4(sw.reshape(N, G)), s_test)):
+        raise ValueError("unswizzle failed!")
 
     # 2. Verify NVFP4 4/6 round-trip on [2, 512, 2048] and [2, 4096, 512]
     for shape in ((2, 512, 2048), (2, 4096, 512)):
@@ -435,15 +437,18 @@ def self_test():
         q, s, g = quantize_nvfp4_46_batch(w)
         dq = dequantize_nvfp4_46_one(q[0], s[0], g[0])
         cos = cosine_sim(w[0], dq)
-        assert cos > 0.992, f"NVFP4 cos too low: {cos}"
+        if not (cos > 0.992):
+            raise ValueError(f"NVFP4 cos too low: {cos}")
         print(f"SELF_TEST NVFP4 {shape}: cos={cos:.6f} q={tuple(q.shape)} s={tuple(s.shape)}")
 
     # 3. Verify MXFP8 round-trip on [1024, 1024] + large-tensor FP64 cosine stability (75M elems)
     wm = torch.randn((1024, 1024), dtype=torch.bfloat16) * 0.02
     qm, sm = quantize_mxfp8_cpu(wm)
     cos_m = cosine_sim(wm, dequantize_mxfp8_cpu(qm, sm))
-    assert cos_m > 0.999, f"MXFP8 cos too low: {cos_m}"
+    if not (cos_m > 0.999):
+        raise ValueError(f"MXFP8 cos too low: {cos_m}")
     big = torch.full((12288, 6144), 0.018, dtype=torch.bfloat16)
     cos_big = cosine_sim(big, big)
-    assert cos_big > 0.999999, f"FP64 cosine regression on 75M tensor: {cos_big}"
+    if not (cos_big > 0.999999):
+        raise ValueError(f"FP64 cosine regression on 75M tensor: {cos_big}")
     print(f"SELF_TEST MXFP8 (1024,1024): cos={cos_m:.6f} | 75M self_cos={cos_big:.8f}")

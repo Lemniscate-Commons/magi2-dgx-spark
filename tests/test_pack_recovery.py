@@ -76,3 +76,57 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             stage.durable_move(src, dest)
         self.assertEqual(dest.read_bytes(), b"hello")
+
+    def test_boolean_audit_rejected(self):
+        for k in ("nvfp4", "mxfp8"):
+            audit = self.meta["audit_"+k]
+            new = dict(audit)
+            new[next(iter(new))] = True
+            self.meta["audit_"+k] = new
+            (self.layer/"manifest.json").write_text(json.dumps(self.meta))
+            with self.assertRaises(ValueError):
+                stage.seal(2)
+            self.meta["audit_"+k] = audit
+
+    def test_split_interrupted_no_orphan(self):
+        key = stage.split_header(2)[0]
+        fake = {key: dict(shape=[8192, 6144], dtype="BF16", data_offsets=[0, 100663296])}
+        with patch.object(stage, "header", return_value=(fake, 0)):
+            with self.assertRaisesRegex(ValueError, "short split"):
+                stage.extract(2)
+        self.assertFalse(list(self.layer.glob("*.tmp")))
+
+    def test_no_silent_none_pin(self):
+        self.assertIn(stage.shard(41), stage.PINS)
+        for name in ("base/model.safetensors.index.json", "base/config.json", "vae/Wan2.2_VAE.pth",
+                     "ear_vae/pretrained_weight/ear_vae_44k.pyt", "turbo_vae/config.json",
+                     "turbo_vae/model.safetensors", "text_encoder/model.safetensors.index.json"):
+            self.assertIn(name, stage.PINS)
+        with patch.dict(stage.PINS):
+            del stage.PINS["vae/Wan2.2_VAE.pth"]
+            with self.assertRaises((ValueError, KeyError)):
+                list(stage.media(0))
+
+    def test_no_optimized_away_guards(self):
+        import ast
+        tree = ast.parse((Path(stage.__file__).parent/"packing.py").read_text(encoding="utf-8"))
+        self.assertFalse(any(isinstance(x, ast.Assert) for x in ast.walk(tree)))
+
+    def test_encoder_rejects_drift_and_foreign_shards(self):
+        folder = self.root/"text_encoder"
+        folder.mkdir()
+        names = [f"part-{i}.safetensors" for i in range(11)]
+        def write_index(last):
+            index = {str(i): n for i, n in enumerate(names[:-1]+[last])}
+            (folder/"model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+            return {"text_encoder/"+p.name: (p.stat().st_size, stage.sha(p)) for p in folder.iterdir()}
+        for n in names:
+            (folder/n).write_bytes(b"test")
+        with patch.dict(stage.PINS, write_index(names[-1]), clear=True):
+            stage.verify_encoder()
+            (folder/names[0]).write_bytes(b"tamE")
+            with self.assertRaisesRegex(ValueError, "checkpoint mismatch"):
+                stage.verify_encoder()
+        with patch.dict(stage.PINS, write_index("foreign.safetensors"), clear=True):
+            with self.assertRaisesRegex(ValueError, "unexpected encoder"):
+                stage.verify_encoder()

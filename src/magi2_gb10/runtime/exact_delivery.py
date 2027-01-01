@@ -28,6 +28,33 @@ def preview_contract(shape, fps, preset):
     return dict(contract="single-pass-preview", native_frames=377, seconds=30.16, pcm_samples=377*SAMPLES)
 
 
+def preview_inputs(shape, fps, raw_samples, aligned_samples, ranks):
+    result = preview_contract(shape, fps, "draft")
+    target = result["pcm_samples"]
+    require(raw_samples >= target and aligned_samples == target, "Truncated preview or wrong PCM alignment")
+    require(len(ranks) == 4 and all(type(r.get("rank")) is int and r["rank"] == i
+            and r.get("full_generation") is True and r.get("finite") is True
+            and type(r.get("pswpout_delta")) is int and r["pswpout_delta"] == 0
+            and r.get("preset") == "draft" for i, r in enumerate(ranks)), "Incomplete preview rank evidence")
+    return result
+
+
+def inspect_preview(root):
+    from magi2_gb10.runtime.delivery import bytes_hash
+    from magi2_gb10.runtime.receipt import inspect_video
+
+    rgb, pcm, _ = _load(root)
+    paths = [root / f"result-rank{i}.json" for i in range(4)]
+    require(set(root.glob("result-rank*.json")) == set(paths), "Expected exactly four preview ranks")
+    ranks = [json.loads(p.read_bytes()) for p in paths]
+    aligned = io.array(root/"output.aligned.npy")
+    result = preview_inputs(rgb.shape, 12.5, len(pcm), len(aligned), ranks)
+    require(aligned.dtype == pcm.dtype and aligned.shape == (len(aligned), 2)
+            and bytes_hash(aligned) == bytes_hash(pcm[:len(aligned)]), "Preview PCM drift")
+    inspect_video(root/"output.mp4", rgb, 12.5, len(aligned))
+    return result
+
+
 def fade_samples(ms):
     require(type(ms) is int and (ms == 0 or 10 <= ms <= 40), "Use 0 or 10..40 ms")
     return round(ms*RATE/1000)
@@ -164,10 +191,7 @@ def main(argv=None):
             sub.add_argument("--"+name, type=Path, required=True)
     args = cli.parse_args(argv)
     if args.command == "preview":
-        rgb, pcm, _ = _load(args.root)
-        row = json.loads((args.root / "result-rank0.json").read_bytes())
-        result = preview_contract(rgb.shape, 12.5, row["preset"])
-        require(row["full_generation"] is True and row["finite"] is True and len(pcm) > 0, "Incomplete preview")
+        result = inspect_preview(args.root)
     elif args.command == "join":
         result = join(args.left, args.right, args.out, args.fade_ms)
     else:
