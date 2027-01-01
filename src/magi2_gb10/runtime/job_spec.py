@@ -86,7 +86,8 @@ def _spec(args, src, path):
     fps = _number(option("fps", 12.5 if seconds >= 10 else 25.0), "fps")
     if seconds <= 0 or fps not in (12.5, 25.0):
         raise ValueError("Use a positive duration and 12.5 or 25 fps")
-    if f is not None and args.seconds is None and "seconds" not in src:
+    cli_frames = bool(args.geometry) or args.frames is not None
+    if f is not None and args.seconds is None and (cli_frames or "seconds" not in src):
         seconds = f / fps
     elif f is not None and abs(f - seconds * fps) > 1e-6:
         raise ValueError("Conflicting frames and seconds at the requested fps")

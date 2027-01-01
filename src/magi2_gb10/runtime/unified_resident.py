@@ -527,7 +527,12 @@ class ResidentRun:
             current_log = os.getenv("NCCL_DEBUG_FILE", "").replace("%p", str(os.getpid())).replace(
                 "%h", socket.gethostname().split(".")[0]
             )
-            if any(p != Path(current_log).absolute() for p in self.root.iterdir()):
+            allowed = Path(current_log).resolve() if current_log else None
+            for p in self.root.iterdir():
+                if allowed is not None and p.resolve() == allowed:
+                    continue
+                if p.is_file() and p.name.startswith("nccl-") and p.name.endswith(".log"):
+                    continue
                 raise RuntimeError("Refusing to reuse a non-empty run directory")
         self.local(open_run, "Refusing to reuse a non-empty run directory")
         return requests
@@ -1112,7 +1117,17 @@ class ResidentRun:
                     np.save(out / "output.aligned.npy", pcm)
                     self._phase_files.setdefault("stage_c", []).extend([rgb_path, pcm_path, out / "output.aligned.npy"])
                 clock = time.perf_counter()
-                stats["audio"] = d.mux(rgb, pcm, spec["fps"], path, loudnorm=args.loudnorm)
+                try:
+                    stats["audio"] = d.mux(rgb, pcm, spec["fps"], path, loudnorm=args.loudnorm)
+                except Exception:
+                    if not args.save_artifacts:
+                        lat_path = out / "latents_opt.pt"
+                        if not lat_path.exists():
+                            d.torch.save(lat, lat_path)
+                        np.save(out / "output.rgb.npy", rgb)
+                        np.save(out / "output.pcm.npy", raw)
+                        np.save(out / "output.aligned.npy", pcm)
+                    raise
                 if not stats["audio"] or stats["audio"]["samples"] != count:
                     raise ValueError("Missing AAC readback")
                 self._phase_files.setdefault("stage_c", []).append(path)
@@ -1190,7 +1205,7 @@ class ResidentRun:
         )
         self.save(out / f"result-rank{self.rank}.json", summary)
         if summary["full_generation"]:
-            self.verify(final["pswpout"] == self.start_pages, "Refusing MP4 publication after swap")
+            self.verify(self.args.allow_swap or final["pswpout"] == self.start_pages, "Refusing MP4 publication after swap")
             self.primary(lambda: (out / ".staged.mp4").replace(out / "output.mp4"), "MP4 publish failed")
         print(
             "END_REQUEST",

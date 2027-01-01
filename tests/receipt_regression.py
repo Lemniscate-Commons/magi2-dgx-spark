@@ -26,7 +26,15 @@ class Negative(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.src = base = Path(cls.tmp.name)
-        frames = np.zeros((41, 16, 16, 3), np.uint8)
+        t = np.linspace(0, 1, 41, dtype=np.float32)[:, None, None]
+        y = np.linspace(0, 1, 16, dtype=np.float32)[None, :, None]
+        x = np.linspace(0, 1, 16, dtype=np.float32)[None, None, :]
+        t, y, x = np.broadcast_arrays(t, y, x)
+        frames = np.stack([
+            (40 + 170 * (0.5 * x + 0.5 * t)).clip(0, 255),
+            (50 + 150 * (0.5 * y + 0.5 * (1.0 - t))).clip(0, 255),
+            (60 + 140 * (0.5 * (1.0 - x) + 0.5 * y)).clip(0, 255),
+        ], axis=-1).astype(np.uint8)
         pcm = np.zeros((41 * 3528, 2), np.float32)
         pcm[:] = (.1 * np.sin(np.arange(len(pcm)) * .1))[:, None]
         for key, data in (("rgb", frames), ("pcm", pcm), ("aligned", pcm)):
@@ -133,6 +141,56 @@ class Negative(unittest.TestCase):
         data[-1] ^= 1
         p.write_bytes(data)
         self.reject()
+
+    def test_15_black_screen_rejected(self):
+        rgb = np.load(self.root / "output.rgb.npy")
+        pcm = np.load(self.root / "output.aligned.npy")
+        black = np.zeros_like(rgb)
+        audio = mux_verified(imageio_ffmpeg.get_ffmpeg_exe(), black, pcm, 12.5, self.root / "output.mp4", True)
+        audio["rgb_sha256"] = bytes_hash(rgb)
+        c = json.loads((self.root / "stage_c.json").read_bytes())
+        c["audio"] = audio
+        c["output_sha256"] = hashlib.sha256((self.root / "output.mp4").read_bytes()).hexdigest()
+        write(self.root / "stage_c.json", c)
+        with self.assertRaisesRegex(ValueError, "black|diverged|contrast"):
+            issue(self.root, COMMIT, PIN, "forged.json")
+
+    def test_16_swapped_frames_rejected(self):
+        rgb = np.load(self.root / "output.rgb.npy")
+        pcm = np.load(self.root / "output.aligned.npy")
+        swapped = rgb[::-1].copy()
+        audio = mux_verified(imageio_ffmpeg.get_ffmpeg_exe(), swapped, pcm, 12.5, self.root / "output.mp4", True)
+        audio["rgb_sha256"] = bytes_hash(rgb)
+        c = json.loads((self.root / "stage_c.json").read_bytes())
+        c["audio"] = audio
+        c["output_sha256"] = hashlib.sha256((self.root / "output.mp4").read_bytes()).hexdigest()
+        write(self.root / "stage_c.json", c)
+        with self.assertRaisesRegex(ValueError, "diverged|PSNR"):
+            issue(self.root, COMMIT, PIN, "swapped.json")
+
+    def test_17_nonmonotonic_pts_and_bad_frame_count(self):
+        with self.assertRaises(ValueError):
+            validate_pts([0.0, 0.08, 0.08], 12.5, 3)
+        rgb = np.load(self.root / "output.rgb.npy")
+        pcm = np.load(self.root / "output.aligned.npy")
+        short = rgb[:-1].copy()
+        short_pcm = pcm[:round(len(short) * 44100 / 12.5)].copy()
+        mux_verified(imageio_ffmpeg.get_ffmpeg_exe(), short, short_pcm, 12.5, self.root / "short.mp4", True)
+        from magi2_gb10.runtime.receipt import inspect_video
+        with self.assertRaises(ValueError):
+            inspect_video(self.root / "short.mp4", rgb, 12.5, len(short_pcm))
+
+    def test_18_exact_1024_aac_packets(self):
+        import av
+        pts = []
+        with av.open(str(self.root / "output.mp4")) as f:
+            a = f.streams.audio[0]
+            for pkt in f.demux(a):
+                if pkt.pts is not None:
+                    pts.append(int(pkt.pts))
+        steps = [b - a for a, b in zip(pts, pts[1:])]
+        self.assertTrue(len(steps) > 100)
+        self.assertEqual(set(steps), {1024})
 
 
 if __name__ == "__main__":

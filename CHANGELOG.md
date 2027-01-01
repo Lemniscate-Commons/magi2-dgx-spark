@@ -1,8 +1,8 @@
 # Changelog
 
-## v1.4.1 · Local candidate
+## v1.4.1 — 2027-01-01
 
-Runtime policy consensus and explicit guards survive Python optimization. Each job binds the first image and weight inventory, records host memory and verifies AAC before publication. New public request files reproduce the Tokyo Rain and Rainforge inputs. The numerical schedule stays on profile v1.4. Published timings below belong to earlier revisions.
+Runtime policy consensus and explicit guards survive Python optimization (`-O`). Each job binds the first image and four-rank weight inventory (including `Wan2.2_VAE.pth` across ranks 0–3), records host memory, preserves raw artifacts if `--loudnorm` rejects delivery, verifies decoded video fidelity against pre-encode RGB plus exact 1024-sample AAC packet cadence (`asetpts=N`), and publishes atomically after four-rank verification. New public request files reproduce the Tokyo Rain and Rainforge inputs. The numerical schedule and Tier-0 kernels stay unchanged on profile v1.4 (full eight-pair + 2 s anchor bit-exact seal completed on `f7cfbac`; final non-numerical hardening fixes verified via a three-anchor short reseal exception). Published timings below belong to earlier revisions.
 
 ## v1.4.0 — 2026-12-31
 

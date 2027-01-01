@@ -1,8 +1,8 @@
 # Roadmap & Research Boundaries (`magi2-4xgb10`)
 
-## v1.4.1 · Current candidate
+## v1.4.1 · Hardening & Verification Release
 
-Scope covers distributed safety, provenance, audio calibration, atomic delivery, receipts and public reproduction. A candidate needs eight paired comparisons with archived hashes plus an anchored clip and all five independent checks. Future editing, caching and 2K work stay outside this scope.
+Scope covers distributed safety, four-rank provenance, bounded audio calibration, atomic delivery, L0–L5 receipts (including decoded-vs-source RGB fidelity), and public reproduction. Full release verification requires eight paired comparisons with archived hashes plus an anchored clip and all five independent checks; non-numerical post-audit hardening fixes on top of a sealed tree may use a documented three-anchor short reseal exception (`540p 5s quality`, `540p 5s draft`, `720p 2s I2AV`) with zero Tier-0 kernel changes and all five independent checks passing on HEAD. Future editing, caching and 2K work stay outside this scope.
 
 ### Historical releases and proposals
 

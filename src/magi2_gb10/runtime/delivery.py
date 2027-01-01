@@ -88,7 +88,7 @@ def encode(ff, x, path, gain, ceiling):
         compressor_peak = 20 * math.log10(max(1e-12, float(np.max(np.abs(x)))))
         reduction = max(0., compressor_peak - ceiling)
         filters = [f"alimiter=limit={10**(ceiling/20):.9f}:attack=1:release=4:level=0:latency=1"]
-    filters.extend(["aresample=44100", "apad", f"atrim=end_sample={n}", "asetpts=N/SR/TB"])
+    filters.extend(["aresample=44100", "apad", f"atrim=end_sample={n}", "asetpts=N"])
     run(ff, [*RAW[:-1], "192000" if ceiling is not None else str(RATE), "-i", "pipe:0",
              "-af", ",".join(filters), "-c:a", "aac", "-b:a", "320k", "-ar", str(RATE),
              "-movie_timescale", str(RATE), str(path)], x)

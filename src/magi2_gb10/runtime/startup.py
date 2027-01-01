@@ -14,9 +14,8 @@ class Policy(NamedTuple):
 def read_policy(env):
     for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
         for setting in env.get(key, "").lower().split(","):
-            if "expandable_segments" in setting and not re.fullmatch(
-                r"\s*expandable_segments\s*:\s*false\s*", setting
-            ):
+            compact = re.sub(r"\s+", "", setting)
+            if "expandable_segments" in compact and compact != "expandable_segments:false":
                 raise ValueError(f"{key}: expandable_segments is unsafe for RoCE")
     def flag(key):
         value = env.get(key, "1")

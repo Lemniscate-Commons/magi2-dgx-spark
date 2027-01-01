@@ -21,8 +21,10 @@ class RuntimeTests(unittest.TestCase):
 
     def test_policy(self):
         for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
-            with self.assertRaises(ValueError):
-                resident.read_policy({key: "max_split_size_mb:32, expandable_segments:True"})
+            for bad in ("max_split_size_mb:32, expandable_segments:True", "expandable_ segments:True", "expandable_segments : 1"):
+                with self.assertRaises(ValueError):
+                    resident.read_policy({key: bad})
+            self.assertTrue(resident.read_policy({key: "expandable_segments : false"}).fuse_qk)
         for key, bad in (("MAGI_FUSE_QK", "yes"), ("MAGI_IO_THREADS", "3"), ("MAGI_IO_DIRECT", "2")):
             with self.assertRaises(ValueError):
                 resident.read_policy({key: bad})
@@ -124,3 +126,139 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(cfg.route(3, 12, False), "dense_bf16")
         self.assertEqual(cfg.route(3, 12, True), "sparse_a")
         self.assertEqual(SparseConfig(enabled=True, backend="sage", dense_steps=(3,), exact_steps=()).route(3, 12, False), "dense_sage")
+
+    def test_expected_files_binds_vae_all_four_ranks(self):
+        from magi2_gb10.runtime.provenance import expected_files
+        counts = [len(expected_files(Path("/models"), r)) for r in range(4)]
+        self.assertEqual(counts, [120, 118, 118, 118])
+        for r in range(4):
+            items = expected_files(Path("/models"), r)
+            self.assertIn("vae/Wan2.2_VAE.pth", items)
+            if r == 0:
+                self.assertIn("base/audio_latent_stats.safetensors", items)
+                self.assertIn("ear_vae/pretrained_weight/ear_vae_44k.pyt", items)
+            else:
+                self.assertNotIn("base/audio_latent_stats.safetensors", items)
+                self.assertNotIn("ear_vae/pretrained_weight/ear_vae_44k.pyt", items)
+
+    def test_geometry_cli_overrides_config_seconds(self):
+        from magi2_gb10.runtime.job_spec import _spec
+        a = resident.parse_args(["--config", "req.json", "--run-dir", "runs", "--geometry", "512", "896", "65"])
+        spec = _spec(a, dict(prompt="test", fps=12.5, seconds=5), Path("req.json"))
+        self.assertEqual((spec["width"], spec["height"], spec["frames"]), (512, 896, 65))
+        self.assertAlmostEqual(spec["seconds"], 5.2, places=6)
+        b = resident.parse_args(["--config", "req.json", "--run-dir", "runs", "--geometry", "512", "896", "65", "--seconds", "5"])
+        with self.assertRaises(ValueError):
+            _spec(b, dict(prompt="test", fps=12.5), Path("req.json"))
+
+    def test_allow_swap_controls_publish_gate(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as tmp:
+            for allow in (False, True):
+                out = Path(tmp) / f"run-{allow}"
+                out.mkdir()
+                (out / ".staged.mp4").write_bytes(b"mp4-bytes")
+                run = object.__new__(resident.ResidentRun)
+                run.args = resident.parse_args(["--config", "req.json", "--run-dir", str(out)] + (["--allow-swap"] if allow else []))
+                run.rank = 0
+                run.root = out
+                run.start_pages = 10
+                run.load_count = 1
+                run.inventory = None
+                run.manifest = None
+                run.checkpoints = [dict(pswpout=11, pinned_bytes=0, pinned_growth_bytes=0,
+                                        rss_growth_bytes=0, resident_growth_bytes=0)]
+                run.events = []
+                run.guard = []
+                run.writes = []
+                run._phase_files = {"stage_a": [], "stage_b": [], "stage_c": []}
+                run.d = SimpleNamespace(
+                    Trace=lambda r, path: SimpleNamespace(data={"jobs": []}, flush=lambda: None),
+                    versions={},
+                )
+                run.local = lambda fn, label="": fn()
+                run.primary = lambda fn, label="": fn()
+                run._phase = lambda name, fn: fn()
+                run._collect = lambda: None
+                run.checkpoint = lambda tag: None
+                run.save = lambda path, data: None
+                run.encode = lambda req, spec, o: {"request": spec}
+                run.denoise = lambda cond, spec, o: (
+                    {"video": np.zeros((1,), np.uint8), "audio": np.zeros((1,), np.uint8)},
+                    {"steps": [{}]*16, "finite": True, "latents_sha256": "a"*64, "video_sha256": "b"*64, "audio_sha256": "c"*64},
+                )
+                run.decode = lambda lat, spec, o: {"ok": True}
+                def verify_fn(ok, label):
+                    if not ok:
+                        raise RuntimeError(label)
+                run.verify = verify_fn
+                spec = dict(config="req.json", prompt="p", image=None, reference_groups=[],
+                            resolution="540p", aspect_ratio="9:16", seconds=5.0, fps=12.5,
+                            seed=121, width=None, height=None, frames=None)
+                with patch.object(resident, "transport", return_value={"ib_channels": 136, "socket_fallback": False}):
+                    if allow:
+                        run.generate(None, spec, {})
+                        self.assertTrue((out / "output.mp4").is_file())
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "swap"):
+                            run.generate(None, spec, {})
+                        self.assertFalse((out / "output.mp4").exists())
+                        self.assertTrue((out / ".staged.mp4").is_file())
+
+    def test_loudnorm_refusal_preserves_raw_artifacts(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            run = object.__new__(resident.ResidentRun)
+            run.args = resident.parse_args(["--config", "req.json", "--run-dir", str(out), "--loudnorm"])
+            run.rank = 0
+            run.device = "cpu"
+            run._phase_files = {"stage_c": []}
+            saved_lat = {}
+            def fake_save(obj, p):
+                Path(p).write_bytes(b"latents")
+                saved_lat["path"] = Path(p)
+            def fail_mux(*a, **kw):
+                raise ValueError("refused: AAC calibration needs listening review")
+            run.dist = SimpleNamespace(broadcast_object_list=lambda arr, src=0: None)
+            run.primary = lambda fn, label="": fn()
+            run.d = SimpleNamespace(
+                np=np,
+                torch=SimpleNamespace(save=fake_save),
+                MODEL=Path(tmp),
+                stream_load=SimpleNamespace(advise_magi=lambda m: None),
+                decode_video_sp4=lambda *a, **kw: (np.full((5, 16, 16, 3), 120, np.uint8), {}),
+                pipe=SimpleNamespace(
+                    SIZES={"540p": {"9:16": (16, 16)}},
+                    AudioVAE=lambda *a, **kw: None,
+                    Magi2Pipeline=SimpleNamespace(_decode_audio=lambda dec, audio: np.zeros((17640, 2), np.float32)),
+                ),
+                mux=fail_mux,
+            )
+            lat = {"video": np.zeros((1, 2, 1, 1), np.float32), "audio": np.zeros((1,), np.float32)}
+            spec = dict(width=16, height=16, frames=5, fps=12.5, seconds=0.4, resolution="540p", aspect_ratio="9:16", image=None)
+            with self.assertRaisesRegex(ValueError, "refused"):
+                run.decode(lat, spec, out)
+            for name in ("latents_opt.pt", "output.rgb.npy", "output.pcm.npy", "output.aligned.npy"):
+                self.assertTrue((out / name).is_file(), name)
+            self.assertFalse((out / "output.mp4").exists())
+
+    def test_open_run_resolves_nccl_logs_with_dotdot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sub" / "runs"
+            root.mkdir(parents=True)
+            (root / "nccl-rank1.log").write_text("ib")
+            dotted = str(root / ".." / "runs" / "nccl-%h-%p.log")
+            run = object.__new__(resident.ResidentRun)
+            run.args = resident.parse_args(["--config", "req.json", "--run-dir", str(root)])
+            run.root = root.resolve()
+            run.consensus = lambda sig, label="": None
+            run.primary = lambda fn, label="": fn()
+            run.local = lambda fn, label="": fn()
+            run.d = SimpleNamespace(pipe=SimpleNamespace(parse_groups=lambda s: [], Request=lambda **kw: kw))
+            spec = dict(prompt="p", image=None, reference_groups=[], seconds=5.0, resolution="540p", aspect_ratio="9:16", fps=12.5, seed=121)
+            with patch.dict("os.environ", {"NCCL_DEBUG_FILE": dotted}):
+                run.check_queue([(None, spec)])
+                (root / "stale.json").write_text("{}")
+                with self.assertRaisesRegex(RuntimeError, "non-empty"):
+                    run.check_queue([(None, spec)])

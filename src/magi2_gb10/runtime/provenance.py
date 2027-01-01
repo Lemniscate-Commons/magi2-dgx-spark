@@ -49,8 +49,9 @@ def expected_files(root, rank):
         for item in ("shared_dense_mxfp8", "split_linear_bf16", f"rank{rank}_moe_nvfp4"):
             names.add(f"quant_46/layer_{i:02d}/{item}.safetensors")
     result = {prefix + name for name in names}
+    result.add("vae/Wan2.2_VAE.pth")
     if rank == 0:
-        result.update({"vae/Wan2.2_VAE.pth", "base/audio_latent_stats.safetensors",
+        result.update({"base/audio_latent_stats.safetensors",
                        "ear_vae/pretrained_weight/ear_vae_44k.pyt"})
     return result
 

@@ -194,7 +194,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" bench   # 四机同时启动，确认 NET
 
 ### 4. 原生生成与音频交付
 
-当前候选 v1.4.1 默认使用 v1.4 quality。四机使用同一条命令。首个公开示例读取种子 121 的 [Tokyo Rain](configs/public/tokyo_rain_540p5.json)，无需私人素材。下方图生示例需在 0 秩准备 `inputs/sample-portrait.png`。[六组参考示例](configs/six_groups.example.json) 只提供路径结构。
+`v1.4.1` 默认使用 v1.4 quality。四机使用同一条命令。首个公开示例读取种子 121 的 [Tokyo Rain](configs/public/tokyo_rain_540p5.json)，无需私人素材。下方图生示例需在 0 秩准备 `inputs/sample-portrait.png`。[六组参考示例](configs/six_groups.example.json) 只提供路径结构。
 
 建议开启 `--loudnorm`。关闭时原声真峰超过 0 dBTP 会警告，编码可能削波。短于 3 秒按峰值约束线性增益，长片依次尝试 −14、−16、−18 LUFS，回读真峰须 ≤ −1.5 dBTP。静音单列。四秩终检通过后才发布 MP4。原始 PCM、裁齐 PCM 与交付文件各自校验。
 

@@ -196,7 +196,7 @@ bash scripts/run_node.sh "$MAGI2_RANK" bench   # launch together on all 4 ranks;
 
 ### 4. Native generation and audio delivery
 
-The v1.4.1 candidate defaults to v1.4 quality. Run each command on all four hosts. The public [Tokyo Rain](configs/public/tokyo_rain_540p5.json) example uses seed 121 and no reference assets. For image conditioning, supply `inputs/sample-portrait.png` on rank 0. The [six-group example](configs/six_groups.example.json) contains placeholders only.
+`v1.4.1` defaults to v1.4 quality. Run each command on all four hosts. The public [Tokyo Rain](configs/public/tokyo_rain_540p5.json) example uses seed 121 and no reference assets. For image conditioning, supply `inputs/sample-portrait.png` on rank 0. The [six-group example](configs/six_groups.example.json) contains placeholders only.
 
 Use `--loudnorm` to prevent clipping. With it disabled, peaks above 0 dBTP trigger a warning. Clips below three seconds use peak-constrained linear gain. Longer clips try −14, −16 and −18 LUFS with an AAC readback ceiling of −1.5 dBTP. Silence has a separate status. Raw PCM, aligned PCM and the final file have distinct checks. Publication waits for all four ranks.
 

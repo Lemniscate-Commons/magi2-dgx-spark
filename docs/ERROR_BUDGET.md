@@ -114,7 +114,7 @@ When testing any new kernel or schedule change, test **same-trajectory levers be
 
 ### Audio Clipping (`> 0 dBTP`) or Tail Frame Duplication
 - **Cause**: Raw EAR-VAE output can exceed `0 dBTP` (e.g. `+1.87 dBTP` measured on native 720p); 25 fps short clips whose native frame count is 1 short of `round(seconds * fps)` (e.g. 49 vs 50 frames at 2 s) duplicate the tail frame by default.
-- **Fix**: Pass `--loudnorm` to `unified_resident.py` or `stage_c_decode.py` (two-pass FFmpeg linear `loudnorm=I=-14:TP=-1:LRA=11` from raw float PCM; verify the encoded AAC true peak afterwards), and pass `--trim-tail-dup` when you want exact native frame counts without tail duplication.
+- **Fix**: Pass `--loudnorm` to `unified_resident.py` or `stage_c_decode.py` (which applies calibrated linear gain on `<3 s` clips, or an ordered `-14 / -16 / -18 LUFS` ladder with 192 kHz linked `7:1` compressor + lookahead true-peak limiter targeting `<= -1.5 dBTP` readback from raw float PCM; if calibration refuses delivery, raw `latents_opt.pt`, RGB, and PCM are still preserved), and pass `--trim-tail-dup` when you want exact native frame counts without tail duplication.
 
 ### Audio / End-of-Clip Prompt Drift
 - **Observation**: At 15 s 720p, MAGI-2's joint audio head can occasionally synthesize rhythmic vocal-like phrasing even when instrumental audio or late-clip silence is requested, and final frames can fade near black.

@@ -40,7 +40,8 @@ def check_window(base, actual, child, start, end):
 
 
 def validate_pts(times, fps, count):
-    require(len(times) == count and all(abs(t - i / fps) <= 1e-6 for i, t in enumerate(times)),
+    require(len(times) == count and all(b > a for a, b in zip(times, times[1:])) and
+            all(abs(t - i / fps) <= 1e-6 for i, t in enumerate(times)),
             "Frame count or PTS mismatch")
 
 
@@ -57,11 +58,32 @@ def check_levels(audio, measured, samples):
         require(0 <= audio["limiter_db"] <= 3 and .95 <= audio["cor"] <= 1.000001, "Dynamics")
 
 
-def inspect_video(path, shape, fps, samples):
+def compare_frame(source, decoded):
+    src = source.astype(np.float32)
+    dec = decoded.astype(np.float32)
+    diff = np.abs(dec - src)
+    mae = float(diff.mean())
+    mse = float(np.mean((dec - src) ** 2))
+    psnr = 100.0 if mse == 0.0 else min(100.0, 10.0 * math.log10((255.0 * 255.0) / mse))
+    src_mean, dec_mean = float(src.mean()), float(dec.mean())
+    src_std, dec_std = float(src.std()), float(dec.std())
+    luma_diff = abs(dec_mean - src_mean)
+    require(not (src_mean >= 12.0 and dec_mean < 4.0), "Decoded frame collapsed to black")
+    require(not (src_std >= 8.0 and dec_std < 0.5 * src_std), "Decoded frame lost visual contrast")
+    require(psnr >= 26.0 and mae <= 12.0 and luma_diff <= 8.0,
+            f"Decoded frame diverged from source RGB (psnr={psnr:.2f}dB mae={mae:.2f} luma_diff={luma_diff:.2f})")
+    return psnr, mae, luma_diff
+
+
+def inspect_video(path, rgb, fps, samples):
     import av
+    require(rgb.ndim == 4 and rgb.dtype == np.uint8 and rgb.shape[3] == 3 and len(rgb) > 0,
+            "Invalid reference RGB")
+    shape = rgb.shape
     times = []
     pixels = hashlib.sha256()
     packets = hashlib.sha256()
+    psnrs, maes, luma_diffs = [], [], []
     with av.open(str(path)) as file:
         require(len(file.streams) == 2 and len(file.streams.video) == len(file.streams.audio) == 1,
                 "Unexpected stream layout")
@@ -72,11 +94,25 @@ def inspect_video(path, shape, fps, samples):
         for packet in file.demux(v):
             packets.update(bytes(packet))
             for frame in packet.decode():
+                idx = len(times)
+                require(idx < shape[0], "Frame count or PTS mismatch")
                 require((frame.height, frame.width) == tuple(shape[1:3]), "Encoded frame geometry")
                 times.append(float(frame.pts * frame.time_base))
-                pixels.update(frame.to_ndarray(format="rgb24").tobytes())
+                arr = frame.to_ndarray(format="rgb24")
+                psnr, mae, luma_diff = compare_frame(rgb[idx], arr)
+                psnrs.append(psnr)
+                maes.append(mae)
+                luma_diffs.append(luma_diff)
+                pixels.update(arr.tobytes())
     validate_pts(times, fps, shape[0])
-    return dict(decoded_sha256=pixels.hexdigest(), payload_sha256=packets.hexdigest(), pts=times)
+    mean_psnr = float(np.mean(psnrs))
+    min_psnr = float(min(psnrs))
+    max_mae = float(max(maes))
+    max_luma = float(max(luma_diffs))
+    require(mean_psnr >= 30.0, f"Decoded video mean PSNR too low ({mean_psnr:.2f}dB)")
+    return dict(decoded_sha256=pixels.hexdigest(), payload_sha256=packets.hexdigest(), pts=times,
+                frames=shape[0], min_psnr_db=round(min_psnr, 4), mean_psnr_db=round(mean_psnr, 4),
+                max_frame_mae=round(max_mae, 4), max_luma_diff=round(max_luma, 4))
 
 
 def ranks(root, launch, pin):
@@ -142,7 +178,7 @@ def evidence(root, commit, pin):
             "PCM sample alignment")
     media = checked(root, "output.mp4")
     require(sha(media) == c["output_sha256"], "MP4 changed")
-    integrity = inspect_video(media, rgb.shape, fps, samples)
+    integrity = inspect_video(media, rgb, fps, samples)
     decoded, levels = inspect_audio(imageio_ffmpeg.get_ffmpeg_exe(), media, samples)
     require(levels == audio["readback"] and bytes_hash(decoded) == audio["decoded_sha256"] and
             abs(correlation(aligned, decoded) - audio["cor"]) <= 1e-6, "AAC readback mismatch")
